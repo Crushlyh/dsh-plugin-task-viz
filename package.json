@@ -2,6 +2,8 @@
   "name": "dsh-plugin-task-viz",
   "version": "0.1.0",
   "description": "Standalone Antigravity-style task execution visualization plugin (inline focus & steps, hybrid diff, artifact review gate, subagent & terminal overview) for DeepSeek Harness.",
+  "icon": "icon.svg",
+  "author": "Crushlyh",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -34,13 +36,22 @@
     "lib/",
     "src/",
     "cordis.patch.yml",
+    "icon.svg",
     "README.md",
+    "README.zh-CN.md",
+    "CHANGELOG.md",
+    "LICENSE",
     "package.json"
   ],
   "dsh": {
     "manifestVersion": 1,
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "compatibility": {
+      "dshReleases": {
+        "0.3.0-rc.1+": "compatible"
+      }
     },
     "client": {
       "platform": "web",
@@ -109,6 +120,7 @@
   ],
   "scripts": {
     "build": "node scripts/build.mjs",
+    "prepare": "npm run build",
     "typecheck": "tsc --noEmit",
     "test": "node --test test/*.test.mjs"
   }
