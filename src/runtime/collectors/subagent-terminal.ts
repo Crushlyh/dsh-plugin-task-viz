@@ -1,0 +1,412 @@
+import type {
+  DshHostContext,
+  DshToolExec,
+  DshToolResult,
+  StepStatus,
+  SubagentStatus,
+  TaskStep,
+} from '../../shared/types.js'
+import type { TaskVizStore } from '../store.js'
+import { resolveSessionCwd } from '../session-cwd.js'
+import type { HybridDiffEngine } from './diff-engine.js'
+import { deriveFallbackFocus } from './focus-fallback.js'
+
+const MUTATING_FILE_TOOLS = new Set([
+  'write',
+  'write_file',
+  'edit',
+  'edit_file',
+  'apply_patch',
+  'str_replace_editor',
+  'ops_write_file',
+  'ops_edit_file',
+  'ops_replace',
+  'ops_batch',
+])
+
+const SHELL_TOOLS = new Set([
+  'bash',
+  'pwsh',
+  'shell',
+  'terminal_send',
+  'terminal_read',
+  'user_terminal_read',
+  'job_output',
+  'run_command',
+  'ops_bash',
+  'ops_pwsh',
+  'bash_persistent',
+  'pwsh_persistent',
+])
+
+const SUBAGENT_TOOLS = new Set(['subagent', 'subagent_fork'])
+
+const VIZ_SELF_TOOLS = new Set(['update_focus', 'update_steps', 'write_artifact'])
+
+export function resolveSessionId(execOrPayload: unknown): string {
+  const obj = execOrPayload as Record<string, unknown> | undefined
+  if (!obj) return 'default'
+
+  const agent = obj['agent'] as Record<string, unknown> | undefined
+  const session = (obj['session'] ?? agent?.['session']) as Record<string, unknown> | undefined
+  const candidates = [
+    obj['sessionId'],
+    session?.['id'],
+    session?.['sessionId'],
+    agent?.['sessionId'],
+  ]
+  for (const c of candidates) {
+    if (typeof c === 'string' && c.trim() !== '') return c.trim()
+  }
+  return 'default'
+}
+
+function extractFilePathArg(args?: Record<string, unknown>): string | undefined {
+  if (!args) return undefined
+  for (const key of ['path', 'file_path', 'filePath', 'target', 'Path']) {
+    const val = args[key]
+    if (typeof val === 'string' && val.trim() !== '') return val.trim()
+  }
+  return undefined
+}
+
+function extractShellCommand(args?: Record<string, unknown>): string | undefined {
+  if (!args) return undefined
+  for (const key of ['command', 'CommandLine', 'cmd', 'script', 'input']) {
+    const val = args[key]
+    if (typeof val === 'string' && val.trim() !== '') return val.trim()
+  }
+  return undefined
+}
+
+function extractTerminalText(result?: DshToolResult): { text: string; exitCode?: number } {
+  if (!result) return { text: '' }
+  const val = result.value
+  let exitCode: number | undefined
+  let text = ''
+
+  if (typeof val === 'string') {
+    text = val
+  } else if (val && typeof val === 'object') {
+    const rec = val as Record<string, unknown>
+    if (typeof rec['exitCode'] === 'number') exitCode = rec['exitCode']
+    else if (typeof rec['code'] === 'number') exitCode = rec['code']
+    const parts: string[] = []
+    if (typeof rec['output'] === 'string') parts.push(rec['output'])
+    if (typeof rec['stdout'] === 'string') parts.push(rec['stdout'])
+    if (typeof rec['stderr'] === 'string' && rec['stderr'].trim()) parts.push(rec['stderr'])
+    text = parts.join('\n')
+  }
+
+  if (!text && typeof result.content === 'string') {
+    text = result.content
+  }
+  return { text, ...(exitCode !== undefined ? { exitCode } : {}) }
+}
+
+function mapTodoStatus(raw: unknown): StepStatus {
+  const s = typeof raw === 'string' ? raw.toLowerCase() : ''
+  if (s === 'in_progress' || s === 'running' || s === 'active') return 'in_progress'
+  if (s === 'done' || s === 'completed') return 'done'
+  if (s === 'skipped' || s === 'cancelled') return 'skipped'
+  if (s === 'failed' || s === 'error') return 'failed'
+  return 'pending'
+}
+
+function parseTodoWriteArgs(args?: Record<string, unknown>): TaskStep[] | null {
+  const list = args?.['todos'] ?? args?.['items'] ?? args?.['steps']
+  if (!Array.isArray(list)) return null
+
+  const out: TaskStep[] = []
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue
+    const rec = item as Record<string, unknown>
+    const title = rec['content'] ?? rec['title'] ?? rec['text']
+    if (typeof title !== 'string' || !title.trim()) continue
+    out.push({
+      title: title.trim(),
+      status: mapTodoStatus(rec['status']),
+    })
+  }
+  return out
+}
+
+function clipSingleLine(raw: string, maxLen: number): string {
+  const single = raw.replace(/\s+/g, ' ').trim()
+  if (single.length <= maxLen) return single
+  return `${single.slice(0, maxLen - 1)}…`
+}
+
+function extractSubagentPromptMeta(args?: Record<string, unknown>): { role?: string; focus?: string } {
+  if (!args) return {}
+  let role: string | undefined
+  for (const key of ['role', 'agent', 'preset', 'name']) {
+    const v = args[key]
+    if (typeof v === 'string' && v.trim()) {
+      role = clipSingleLine(v, 48)
+      break
+    }
+  }
+  let focus: string | undefined
+  for (const key of ['description', 'title', 'prompt', 'task']) {
+    const v = args[key]
+    if (typeof v === 'string' && v.trim()) {
+      focus = clipSingleLine(v, 120)
+      break
+    }
+  }
+  return {
+    ...(role ? { role } : {}),
+    ...(focus ? { focus } : {}),
+  }
+}
+
+function extractAssistantPreview(msg: unknown): string | undefined {
+  if (!msg) return undefined
+  if (typeof msg === 'string') {
+    const trimmed = clipSingleLine(msg, 160)
+    return trimmed || undefined
+  }
+  if (typeof msg !== 'object') return undefined
+  const rec = msg as Record<string, unknown>
+  if (typeof rec['text'] === 'string' && rec['text'].trim()) {
+    return clipSingleLine(rec['text'], 160)
+  }
+  const content = rec['content']
+  if (typeof content === 'string' && content.trim()) {
+    return clipSingleLine(content, 160)
+  }
+  if (Array.isArray(content)) {
+    const parts: string[] = []
+    for (const part of content) {
+      if (part && typeof part === 'object') {
+        const text = (part as Record<string, unknown>)['text']
+        if (typeof text === 'string' && text.trim()) parts.push(text)
+      }
+    }
+    const joined = clipSingleLine(parts.join(' '), 160)
+    return joined || undefined
+  }
+  return undefined
+}
+
+function mapStopReasonToStatus(stopReason: unknown): SubagentStatus {
+  const s = typeof stopReason === 'string' ? stopReason : ''
+  if (/error|fail|abort|cancel|timeout/i.test(s)) return 'failed'
+  return 'done'
+}
+
+function mapSubagentStatus(eventType: string, rawStatus: unknown): SubagentStatus {
+  const combined = `${eventType} ${typeof rawStatus === 'string' ? rawStatus : ''}`.toLowerCase()
+  if (combined.includes('fail') || combined.includes('error')) return 'failed'
+  if (combined.includes('done') || combined.includes('complete') || combined.includes('finish')) return 'done'
+  if (combined.includes('wait') || combined.includes('pause') || combined.includes('idle')) return 'waiting'
+  return 'running'
+}
+
+export function installLifecycleCollectors(
+  ctx: DshHostContext,
+  store: TaskVizStore,
+  diffEngine: HybridDiffEngine,
+): void {
+  const pendingSubagents = new Map<string, Array<{ role?: string; focus?: string; createdAt: number }>>()
+  const PENDING_TTL_MS = 60_000
+
+  function pruneAndGetQueue(sessionId: string) {
+    const now = Date.now()
+    const list = (pendingSubagents.get(sessionId) ?? []).filter((x) => now - x.createdAt <= PENDING_TTL_MS)
+    if (list.length > 0) pendingSubagents.set(sessionId, list)
+    else pendingSubagents.delete(sessionId)
+    return list
+  }
+
+  ctx.effect(() => {
+    const offPre = ctx.on('tools/pre-execute', async (exec: DshToolExec, next: () => Promise<unknown>) => {
+      const toolName = exec?.name
+      if (toolName && !VIZ_SELF_TOOLS.has(toolName)) {
+        const sessionId = resolveSessionId(exec)
+        const workspaceRoot = await resolveSessionCwd(ctx, sessionId, exec)
+        await store.hydrate(sessionId, workspaceRoot)
+        store.adjustActiveToolCount(sessionId, 1)
+        store.setFocusDerivedIfAllowed(
+          sessionId,
+          deriveFallbackFocus(toolName, exec.arguments),
+          exec.turnId,
+          workspaceRoot,
+        )
+
+        if (SUBAGENT_TOOLS.has(toolName)) {
+          const meta = extractSubagentPromptMeta(exec.arguments)
+          const queue = pruneAndGetQueue(sessionId)
+          queue.push({ ...meta, createdAt: Date.now() })
+          pendingSubagents.set(sessionId, queue)
+        }
+
+        if (MUTATING_FILE_TOOLS.has(toolName)) {
+          const targetPath = extractFilePathArg(exec.arguments)
+          if (targetPath) {
+            await diffEngine.capturePreWriteBaseline(sessionId, workspaceRoot, targetPath)
+          }
+        }
+      }
+      return next()
+    })
+
+    const offPost = ctx.on(
+      'tools/post-execute',
+      async (exec: DshToolExec, result: DshToolResult, next: () => Promise<unknown>) => {
+        const downstream = await next()
+        const toolName = exec?.name
+        if (!toolName || VIZ_SELF_TOOLS.has(toolName)) {
+          return downstream
+        }
+
+        const sessionId = resolveSessionId(exec)
+        const workspaceRoot = await resolveSessionCwd(ctx, sessionId, exec)
+        store.adjustActiveToolCount(sessionId, -1)
+
+        if (toolName === 'todo_write') {
+          const mapped = parseTodoWriteArgs(exec.arguments)
+          if (mapped) {
+            store.setSteps(sessionId, mapped, 'tool-todo', workspaceRoot)
+          }
+        }
+
+        if (MUTATING_FILE_TOOLS.has(toolName)) {
+          const targetPath = extractFilePathArg(exec.arguments)
+          diffEngine.markFileTouched(sessionId, workspaceRoot, targetPath)
+        } else if (SHELL_TOOLS.has(toolName)) {
+          const cmd = extractShellCommand(exec.arguments)
+          const { text, exitCode } = extractTerminalText(result)
+          const terminalId =
+            typeof exec.arguments?.['terminalId'] === 'string'
+              ? exec.arguments['terminalId']
+              : 'shell-main'
+          const header = cmd ? `$ ${cmd}\n` : ''
+          store.appendTerminalOutput(sessionId, {
+            terminalId,
+            title: toolName,
+            ...(cmd ? { command: cmd } : {}),
+            chunk: `${header}${text}`,
+            status: 'exited',
+            ...(exitCode !== undefined ? { exitCode } : {}),
+          })
+          diffEngine.scheduleRefresh(sessionId, workspaceRoot)
+        }
+
+        return downstream
+      },
+    )
+
+    const offSessionEvent = ctx.on('session/event', (sessionOrPayload: unknown, maybeEvent?: unknown) => {
+      const event = (maybeEvent ?? sessionOrPayload) as Record<string, unknown> | undefined
+      if (!event || typeof event !== 'object') return
+
+      const sessionId = resolveSessionId(maybeEvent ? { session: sessionOrPayload } : event)
+      const type = typeof event['type'] === 'string' ? event['type'] : ''
+      const data = (event['data'] as Record<string, unknown> | undefined) ?? event
+
+      if (type === 'turn/end') {
+        store.markTurnIdle(sessionId)
+        return
+      }
+
+      if (type.startsWith('subagent/')) {
+        const taskId = String(data['taskId'] ?? data['id'] ?? data['childSessionId'] ?? '')
+        if (!taskId) return
+        const status = mapSubagentStatus(type, data['status'])
+        const now = Date.now()
+        store.upsertSubagent(sessionId, {
+          taskId,
+          parentSessionId: sessionId,
+          ...(typeof data['childSessionId'] === 'string' ? { childSessionId: data['childSessionId'] } : {}),
+          role: typeof data['role'] === 'string' ? data['role'] : 'Subagent',
+          status,
+          ...(typeof data['focus'] === 'string' ? { focus: data['focus'] } : {}),
+          startedAt: typeof data['startedAt'] === 'number' ? data['startedAt'] : now,
+          updatedAt: now,
+          ...(status === 'done' || status === 'failed' ? { endedAt: now } : {}),
+          ...(typeof data['error'] === 'string' ? { error: data['error'] } : {}),
+        })
+      }
+    })
+
+    const offSubagentStart = ctx.on('subagent/start', (rawInfo: unknown) => {
+      if (!rawInfo || typeof rawInfo !== 'object') return
+      const info = rawInfo as Record<string, unknown>
+      const parentSessionId =
+        typeof info['parentSessionId'] === 'string' && info['parentSessionId'].trim()
+          ? info['parentSessionId'].trim()
+          : resolveSessionId(info)
+      const taskId = String(info['runId'] ?? info['id'] ?? '').trim()
+      if (!taskId) return
+
+      const queue = pruneAndGetQueue(parentSessionId)
+      const pending = queue.shift()
+      if (queue.length > 0) pendingSubagents.set(parentSessionId, queue)
+      else pendingSubagents.delete(parentSessionId)
+
+      const providerRole =
+        typeof info['provider'] === 'string' && info['provider'].trim() ? info['provider'].trim() : ''
+      const role = pending?.role || providerRole || 'Subagent'
+      const now = Date.now()
+      store.upsertSubagent(parentSessionId, {
+        taskId,
+        parentSessionId,
+        ...(typeof info['id'] === 'string' ? { childSessionId: info['id'] } : {}),
+        role,
+        status: 'running',
+        ...(pending?.focus ? { focus: pending.focus } : {}),
+        startedAt: now,
+        updatedAt: now,
+      })
+    })
+
+    const offSubagentEnd = ctx.on('subagent/end', (rawInfo: unknown) => {
+      if (!rawInfo || typeof rawInfo !== 'object') return
+      const info = rawInfo as Record<string, unknown>
+      const parentSessionId =
+        typeof info['parentSessionId'] === 'string' && info['parentSessionId'].trim()
+          ? info['parentSessionId'].trim()
+          : resolveSessionId(info)
+      const taskId = String(info['runId'] ?? info['id'] ?? '').trim()
+      if (!taskId) return
+
+      const status = mapStopReasonToStatus(info['stopReason'])
+      const preview = extractAssistantPreview(info['lastAssistantMessage'])
+      const existing = store.getSnapshot(parentSessionId).subagents.find((s) => s.taskId === taskId)
+      const providerRole =
+        typeof info['provider'] === 'string' && info['provider'].trim() ? info['provider'].trim() : ''
+      const role = existing?.role || providerRole || 'Subagent'
+      const now = Date.now()
+      store.upsertSubagent(parentSessionId, {
+        taskId,
+        parentSessionId,
+        ...(typeof info['id'] === 'string' ? { childSessionId: info['id'] } : {}),
+        role,
+        status,
+        ...(preview ? { focus: preview } : existing?.focus ? { focus: existing.focus } : {}),
+        startedAt: existing?.startedAt ?? now,
+        updatedAt: now,
+        endedAt: now,
+        ...(status === 'failed'
+          ? { error: preview || (typeof info['stopReason'] === 'string' ? info['stopReason'] : 'failed') }
+          : {}),
+      })
+    })
+
+    const offTurnStopping = ctx.on('agent/turn-stopping', (payload: unknown) => {
+      const sessionId = resolveSessionId(payload)
+      store.markTurnIdle(sessionId)
+    })
+
+    return () => {
+      offPre()
+      offPost()
+      offSessionEvent()
+      offSubagentStart()
+      offSubagentEnd()
+      offTurnStopping()
+    }
+  }, 'dsh-plugin-task-viz: lifecycle collectors')
+}

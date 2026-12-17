@@ -1,0 +1,4 @@
+- insert:
+    - id: task-viz
+      name: 'dsh-plugin-task-viz'
+      disabled: !!js "[...ctx.loader.entries()].some((e) => e.options.name === 'dsh-plugin-task-viz' && e.options.id !== 'task-viz' && !e.disabled)"
