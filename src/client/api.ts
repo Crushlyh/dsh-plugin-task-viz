@@ -108,8 +108,55 @@ export function applyDeltaToSnapshot(
     case 'terminal.appended': {
       const idx = prev.terminals.findIndex((t) => t.terminalId === event.payload.terminalId)
       const next = [...prev.terminals]
-      if (idx >= 0) next[idx] = event.payload
-      else next.push(event.payload)
+      if (idx >= 0) {
+        const existing = next[idx]!
+        next[idx] = {
+          ...existing,
+          ...event.payload,
+        }
+      } else {
+        next.push(event.payload)
+      }
+      return { ...base, terminals: next }
+    }
+    case 'terminal.command.upserted': {
+      const { terminalId, title, command, status, exitCode, entry, truncatedEntries, updatedAt } =
+        event.payload
+      const idx = prev.terminals.findIndex((t) => t.terminalId === terminalId)
+      const next = [...prev.terminals]
+      if (idx >= 0) {
+        const existing = next[idx]!
+        const prevEntries = existing.entries ? [...existing.entries] : []
+        const eIdx = prevEntries.findIndex((e) => e.id === entry.id)
+        if (eIdx >= 0) prevEntries[eIdx] = entry
+        else prevEntries.push(entry)
+        while (prevEntries.length > 80) {
+          prevEntries.shift()
+        }
+        next[idx] = {
+          ...existing,
+          title,
+          ...(command !== undefined ? { command } : {}),
+          status,
+          ...(exitCode !== undefined ? { exitCode } : {}),
+          entries: prevEntries,
+          truncatedEntries,
+          updatedAt,
+        }
+      } else {
+        next.push({
+          terminalId,
+          title,
+          ...(command !== undefined ? { command } : {}),
+          status,
+          ...(exitCode !== undefined ? { exitCode } : {}),
+          lines: [],
+          truncatedLines: 0,
+          entries: [entry],
+          truncatedEntries,
+          updatedAt,
+        })
+      }
       return { ...base, terminals: next }
     }
     default:
@@ -121,39 +168,89 @@ export interface SessionVizSubscription {
   dispose: () => void
 }
 
-export function subscribeSessionViz(
-  sessionId: string,
-  callbacks: {
-    onSnapshot: (snapshot: SessionVizSnapshot) => void
-    onDelta: (event: VizDeltaEvent) => void
-    onConnectionChange?: (connected: boolean) => void
-  },
-): SessionVizSubscription {
-  let disposed = false
-  let ws: WebSocket | undefined
-  let retryTimer: ReturnType<typeof setTimeout> | undefined
-  let backoffMs = 500
-  let lastSeq = -1
-  let resyncing = false
+interface SessionVizCallbacks {
+  onSnapshot: (snapshot: SessionVizSnapshot) => void
+  onDelta: (event: VizDeltaEvent) => void
+  onConnectionChange?: (connected: boolean) => void
+}
+
+interface SharedSessionChannel {
+  subscribers: Set<SessionVizCallbacks>
+  latestSnapshot: SessionVizSnapshot | null
+  connected: boolean
+  ws?: WebSocket
+  retryTimer?: ReturnType<typeof setTimeout>
+  backoffMs: number
+  lastSeq: number
+  resyncing: boolean
+  disposed: boolean
+}
+
+const sharedChannels = new Map<string, SharedSessionChannel>()
+
+function createSharedChannel(sessionId: string): SharedSessionChannel {
+  const channel: SharedSessionChannel = {
+    subscribers: new Set(),
+    latestSnapshot: null,
+    connected: false,
+    backoffMs: 500,
+    lastSeq: -1,
+    resyncing: false,
+    disposed: false,
+  }
+
+  const notifyConnection = (connected: boolean): void => {
+    channel.connected = connected
+    for (const cb of channel.subscribers) {
+      cb.onConnectionChange?.(connected)
+    }
+  }
+
+  const notifySnapshot = (snap: SessionVizSnapshot): void => {
+    channel.latestSnapshot = snap
+    channel.lastSeq = snap.seq
+    for (const cb of channel.subscribers) {
+      cb.onSnapshot(snap)
+    }
+  }
+
+  const notifyDelta = (event: VizDeltaEvent): void => {
+    channel.lastSeq = event.seq
+    if (channel.latestSnapshot) {
+      channel.latestSnapshot = applyDeltaToSnapshot(channel.latestSnapshot, event)
+    }
+    for (const cb of channel.subscribers) {
+      cb.onDelta(event)
+    }
+  }
 
   const resync = async (): Promise<void> => {
-    if (resyncing || disposed) return
-    resyncing = true
+    if (channel.resyncing || channel.disposed) return
+    channel.resyncing = true
     try {
       const snap = await callTaskVizApi<SessionVizSnapshot>('snapshot', { sessionId })
-      if (!disposed) {
-        lastSeq = snap.seq
-        callbacks.onSnapshot(snap)
+      if (!channel.disposed) {
+        notifySnapshot(snap)
       }
     } catch {
       // Ignore transient resync failure; WS reconnect will retry.
     } finally {
-      resyncing = false
+      channel.resyncing = false
     }
   }
 
+  const scheduleReconnect = (): void => {
+    if (channel.disposed || channel.retryTimer) return
+    const wait = channel.backoffMs
+    channel.backoffMs = Math.min(channel.backoffMs * 2, 10_000)
+    channel.retryTimer = setTimeout(() => {
+      channel.retryTimer = undefined
+      connect()
+    }, wait)
+  }
+
   const connect = (): void => {
-    if (disposed) return
+    if (channel.disposed) return
 
     let url: string
     try {
@@ -165,33 +262,35 @@ export function subscribeSessionViz(
       return
     }
 
+    let ws: WebSocket
     try {
       ws = new WebSocket(url)
+      channel.ws = ws
     } catch {
       scheduleReconnect()
       return
     }
 
     ws.onopen = () => {
-      backoffMs = 500
-      callbacks.onConnectionChange?.(true)
+      if (channel.disposed || channel.ws !== ws) return
+      channel.backoffMs = 500
+      notifyConnection(true)
     }
 
     ws.onmessage = (msg) => {
+      if (channel.disposed || channel.ws !== ws) return
       try {
         const frame = JSON.parse(String(msg.data)) as
           | { type: 'snapshot'; snapshot: SessionVizSnapshot }
           | { type: 'delta'; event: VizDeltaEvent }
         if (frame.type === 'snapshot') {
-          lastSeq = frame.snapshot.seq
-          callbacks.onSnapshot(frame.snapshot)
+          notifySnapshot(frame.snapshot)
         } else if (frame.type === 'delta') {
-          if (lastSeq >= 0 && frame.event.seq !== lastSeq + 1) {
+          if (channel.lastSeq >= 0 && frame.event.seq !== channel.lastSeq + 1) {
             void resync()
             return
           }
-          lastSeq = frame.event.seq
-          callbacks.onDelta(frame.event)
+          notifyDelta(frame.event)
         }
       } catch {
         // Ignore malformed frame
@@ -199,33 +298,59 @@ export function subscribeSessionViz(
     }
 
     ws.onclose = () => {
-      callbacks.onConnectionChange?.(false)
+      if (channel.ws !== ws) return
+      channel.ws = undefined
+      if (channel.disposed) return
+      notifyConnection(false)
       scheduleReconnect()
     }
 
     ws.onerror = () => {
-      ws?.close()
+      ws.close()
     }
-  }
-
-  const scheduleReconnect = (): void => {
-    if (disposed || retryTimer) return
-    const wait = backoffMs
-    backoffMs = Math.min(backoffMs * 2, 10_000)
-    retryTimer = setTimeout(() => {
-      retryTimer = undefined
-      connect()
-    }, wait)
   }
 
   void resync()
   connect()
 
+  return channel
+}
+
+export function subscribeSessionViz(
+  sessionId: string,
+  callbacks: SessionVizCallbacks,
+): SessionVizSubscription {
+  let channel = sharedChannels.get(sessionId)
+  if (!channel) {
+    channel = createSharedChannel(sessionId)
+    sharedChannels.set(sessionId, channel)
+  }
+
+  channel.subscribers.add(callbacks)
+  callbacks.onConnectionChange?.(channel.connected)
+  if (channel.latestSnapshot !== null) {
+    callbacks.onSnapshot(channel.latestSnapshot)
+  }
+
+  let unsubscribed = false
   return {
     dispose: () => {
-      disposed = true
-      if (retryTimer) clearTimeout(retryTimer)
-      ws?.close()
+      if (unsubscribed) return
+      unsubscribed = true
+      const active = sharedChannels.get(sessionId)
+      if (!active || active !== channel) return
+      active.subscribers.delete(callbacks)
+      if (active.subscribers.size === 0) {
+        active.disposed = true
+        if (active.retryTimer) {
+          clearTimeout(active.retryTimer)
+          active.retryTimer = undefined
+        }
+        const ws = active.ws
+        active.ws = undefined
+        ws?.close()
+        sharedChannels.delete(sessionId)
+      }
     },
   }
 }

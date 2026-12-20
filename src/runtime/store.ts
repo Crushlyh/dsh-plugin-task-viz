@@ -11,10 +11,48 @@ import type {
   StepsAuthority,
   SubagentNode,
   TaskStep,
+  TerminalCommandEntry,
   TerminalSnapshot,
   VizDeltaEvent,
   WriteArtifactInput,
 } from '../shared/types.js'
+
+export const MAX_TERMINAL_ENTRIES = 80
+export const MAX_COMMAND_STREAM_LINES = 200
+export const MAX_COMMAND_STREAM_BYTES = 32 * 1024
+
+export function trimCommandStream(
+  raw: string,
+  maxLines = MAX_COMMAND_STREAM_LINES,
+  maxBytes = MAX_COMMAND_STREAM_BYTES,
+): { lines: string[]; truncatedLines: number } {
+  if (raw === '') return { lines: [], truncatedLines: 0 }
+  const normalized = raw.replace(/\r\n/g, '\n').split('\n')
+  if (normalized.length > 1 && normalized[normalized.length - 1] === '') {
+    normalized.pop()
+  }
+
+  const lines: string[] = []
+  const lineBytes: number[] = []
+  let totalBytes = 0
+  let truncatedLines = 0
+
+  for (const line of normalized) {
+    const bytes = Buffer.byteLength(line, 'utf8')
+    lines.push(line)
+    lineBytes.push(bytes)
+    totalBytes += bytes
+
+    while (lines.length > maxLines || (lines.length > 1 && totalBytes > maxBytes)) {
+      lines.shift()
+      const evicted = lineBytes.shift() ?? 0
+      totalBytes = Math.max(0, totalBytes - evicted)
+      truncatedLines += 1
+    }
+  }
+
+  return { lines, truncatedLines }
+}
 
 interface RingTerminalState {
   terminalId: string
@@ -26,6 +64,8 @@ interface RingTerminalState {
   lineBytes: number[]
   totalBytes: number
   truncatedLines: number
+  entries: TerminalCommandEntry[]
+  truncatedEntries: number
   updatedAt: number
 }
 
@@ -96,6 +136,7 @@ export class TaskVizStore {
       sessionId,
       workspaceRoot,
       isGitRepo: false,
+      autoOpenOnReview: this.config.autoOpenOnReview,
       seq: 0,
       updatedAt: now,
       focus: {
@@ -162,6 +203,7 @@ export class TaskVizStore {
             ...this.createEmptySnapshot(safeId, resolvedRoot),
             ...parsed,
             workspaceRoot: resolvedRoot,
+            autoOpenOnReview: this.config.autoOpenOnReview,
           }
           rec.terminals.clear()
           for (const t of rec.snapshot.terminals ?? []) {
@@ -170,6 +212,8 @@ export class TaskVizStore {
               ...t,
               lineBytes,
               totalBytes: lineBytes.reduce((a, b) => a + b, 0),
+              entries: Array.isArray(t.entries) ? structuredClone(t.entries) : [],
+              truncatedEntries: typeof t.truncatedEntries === 'number' ? t.truncatedEntries : 0,
             })
           }
         }
@@ -188,6 +232,7 @@ export class TaskVizStore {
   private cloneSnapshot(rec: SessionRecord): SessionVizSnapshot {
     return structuredClone({
       ...rec.snapshot,
+      autoOpenOnReview: this.config.autoOpenOnReview,
       terminals: [...rec.terminals.values()].map(
         ({ lineBytes: _lb, totalBytes: _tb, ...rest }): TerminalSnapshot => rest,
       ),
@@ -257,9 +302,24 @@ export class TaskVizStore {
     const tmp = `${target}.${randomUUID()}.tmp`
 
     const trimmedTerminals: TerminalSnapshot[] = [...rec.terminals.values()].map(
-      ({ lineBytes: _lb, totalBytes: _tb, ...rest }) => ({
+      ({ lineBytes: _lb, totalBytes: _tb, entries, ...rest }) => ({
         ...rest,
         lines: rest.lines.slice(-100),
+        entries: entries.map((entry) => {
+          const trimPersist = (arr: string[], prevTrunc: number) =>
+            arr.length > 120
+              ? { lines: arr.slice(-120), truncated: prevTrunc + (arr.length - 120) }
+              : { lines: arr, truncated: prevTrunc }
+          const out = trimPersist(entry.stdout, entry.truncatedStdoutLines)
+          const err = trimPersist(entry.stderr, entry.truncatedStderrLines)
+          return {
+            ...entry,
+            stdout: out.lines,
+            truncatedStdoutLines: out.truncated,
+            stderr: err.lines,
+            truncatedStderrLines: err.truncated,
+          }
+        }),
       }),
     )
 
@@ -559,6 +619,8 @@ export class TaskVizStore {
         lineBytes: [],
         totalBytes: 0,
         truncatedLines: 0,
+        entries: [],
+        truncatedEntries: 0,
         updatedAt: Date.now(),
       }
       rec.terminals.set(input.terminalId, term)
@@ -609,6 +671,71 @@ export class TaskVizStore {
         updatedAt: term.updatedAt,
       },
     })
+  }
+
+  upsertTerminalCommand(
+    sessionId: string,
+    input: {
+      terminalId: string
+      title?: string
+      entry: TerminalCommandEntry
+    },
+  ): TerminalCommandEntry {
+    const rec = this.ensureRecord(sessionId)
+    let term = rec.terminals.get(input.terminalId)
+    if (!term) {
+      term = {
+        terminalId: input.terminalId,
+        title: input.title ?? input.entry.toolName,
+        command: input.entry.command,
+        status: input.entry.status === 'running' ? 'running' : 'exited',
+        ...(typeof input.entry.exitCode === 'number' ? { exitCode: input.entry.exitCode } : {}),
+        lines: [],
+        lineBytes: [],
+        totalBytes: 0,
+        truncatedLines: 0,
+        entries: [],
+        truncatedEntries: 0,
+        updatedAt: Date.now(),
+      }
+      rec.terminals.set(input.terminalId, term)
+    }
+
+    const saved = structuredClone(input.entry)
+    const idx = term.entries.findIndex((e) => e.id === saved.id)
+    if (idx >= 0) {
+      term.entries[idx] = saved
+    } else {
+      term.entries.push(saved)
+    }
+
+    while (term.entries.length > MAX_TERMINAL_ENTRIES) {
+      term.entries.shift()
+      term.truncatedEntries += 1
+    }
+
+    if (input.title) term.title = input.title
+    term.command = saved.command
+    term.status = term.entries.some((e) => e.status === 'running') ? 'running' : 'exited'
+    if (typeof saved.exitCode === 'number') {
+      term.exitCode = saved.exitCode
+    }
+    term.updatedAt = Date.now()
+
+    this.emit(rec, {
+      type: 'terminal.command.upserted',
+      payload: {
+        terminalId: term.terminalId,
+        title: term.title,
+        ...(term.command ? { command: term.command } : {}),
+        status: term.status,
+        ...(term.exitCode !== undefined ? { exitCode: term.exitCode } : {}),
+        entry: structuredClone(saved),
+        truncatedEntries: term.truncatedEntries,
+        updatedAt: term.updatedAt,
+      },
+    })
+    return saved
   }
 
   async dispose(): Promise<void> {

@@ -8,13 +8,12 @@ import { TerminalsTab } from '../components/TerminalsTab.js'
 import { useTaskViz } from '../hooks/useTaskViz.js'
 import {
   collectFileMatches,
+  collectTerminalMatches,
   countTabSearchMatches,
   filterArtifacts,
   filterFiles,
   filterSteps,
   filterSubagents,
-  filterTerminals,
-  matchTerminalLines,
 } from '../search.js'
 import { theme } from '../theme.js'
 
@@ -84,10 +83,10 @@ function OverviewPanelBody(props: OverviewPanelProps) {
   }, [navParams?.initialTab])
 
   useEffect(() => {
-    if (snapshot?.pendingReview) {
+    if (snapshot?.pendingReview && snapshot.autoOpenOnReview !== false) {
       setTab('artifacts')
     }
-  }, [snapshot?.pendingReview?.reviewId])
+  }, [snapshot?.pendingReview?.reviewId, snapshot?.autoOpenOnReview])
 
   if (!sessionId || !snapshot) {
     return (
@@ -120,17 +119,13 @@ function OverviewPanelBody(props: OverviewPanelProps) {
     ? filterArtifacts(snapshot.artifacts, normalizedQuery).length
     : snapshot.artifacts.length || undefined
 
+  const totalCommandEntries = snapshot.terminals.reduce(
+    (sum, t) => sum + (t.entries?.length ?? 0),
+    0,
+  )
   const terminalsCount = normalizedQuery
-    ? (() => {
-        const lineHits = snapshot.terminals.reduce(
-          (sum, t) => sum + matchTerminalLines(t, normalizedQuery).length,
-          0,
-        )
-        return lineHits > 0
-          ? lineHits
-          : filterTerminals(snapshot.terminals, normalizedQuery).length
-      })()
-    : snapshot.terminals.length || undefined
+    ? collectTerminalMatches(snapshot.terminals, normalizedQuery).length
+    : (totalCommandEntries > 0 ? totalCommandEntries : snapshot.terminals.length) || undefined
 
   const activeTabMatchCount = normalizedQuery
     ? tab === 'files'
@@ -355,7 +350,11 @@ function OverviewPanelBody(props: OverviewPanelProps) {
       {/* Tab Body */}
       <div style={{ flex: 1, minHeight: 0, overflow: 'auto', padding: '12px' }}>
         {tab === 'progress' && (
-          <ProgressTab snapshot={snapshot} searchQuery={normalizedQuery} />
+          <ProgressTab
+            snapshot={snapshot}
+            searchQuery={normalizedQuery}
+            activeMatchIndex={safeMatchIndex}
+          />
         )}
         {tab === 'files' && (
           <FilesTab
@@ -370,6 +369,7 @@ function OverviewPanelBody(props: OverviewPanelProps) {
           <ArtifactsTab
             snapshot={snapshot}
             searchQuery={normalizedQuery}
+            activeMatchIndex={safeMatchIndex}
             readArtifact={readArtifact}
             onResolveReview={resolveReview}
           />

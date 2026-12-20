@@ -2,15 +2,18 @@ import { useEffect, useState } from 'react'
 import type { ArtifactMeta, SessionVizSnapshot } from '../../shared/types.js'
 import { filterArtifacts } from '../search.js'
 import { badgeStyle, buttonStyle, theme } from '../theme.js'
+import { HighlightText } from './HighlightText.js'
 
 export function ArtifactsTab({
   snapshot,
   searchQuery = '',
+  activeMatchIndex = 0,
   readArtifact,
   onResolveReview,
 }: {
   snapshot: SessionVizSnapshot
   searchQuery?: string
+  activeMatchIndex?: number
   readArtifact: (artifactId: string) => Promise<{ meta: ArtifactMeta; content: string }>
   onResolveReview: (reviewId: string, approved: boolean, feedback?: string) => Promise<void>
 }) {
@@ -21,6 +24,18 @@ export function ArtifactsTab({
   const [loading, setLoading] = useState(false)
   const [feedback, setFeedback] = useState('')
   const [submitting, setSubmitting] = useState(false)
+
+  const clampedIdx =
+    searchQuery && visibleArtifacts.length > 0
+      ? ((activeMatchIndex % visibleArtifacts.length) + visibleArtifacts.length) % visibleArtifacts.length
+      : -1
+
+  useEffect(() => {
+    if (searchQuery && clampedIdx >= 0) {
+      const target = visibleArtifacts[clampedIdx]
+      if (target) setSelectedId(target.id)
+    }
+  }, [searchQuery, clampedIdx, visibleArtifacts.length])
 
   useEffect(() => {
     if (pendingReview) {
@@ -99,16 +114,26 @@ export function ArtifactsTab({
       ) : (
         <>
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
-            {visibleArtifacts.map((art) => {
+            {visibleArtifacts.map((art, idx) => {
               const active = selectedMeta?.id === art.id
+              const isMatchActive = searchQuery !== '' && idx === clampedIdx
               return (
                 <button
                   key={art.id}
                   type="button"
                   onClick={() => setSelectedId(art.id)}
-                  style={buttonStyle(active, 'pill')}
+                  style={{
+                    ...buttonStyle(active, 'pill'),
+                    ...(isMatchActive ? { borderColor: theme.warning, boxShadow: `0 0 0 1px ${theme.warning}` } : {}),
+                  }}
                 >
-                  <span>{art.name}</span>
+                  <span>
+                    {searchQuery ? (
+                      <HighlightText text={art.name} query={searchQuery} active={isMatchActive} />
+                    ) : (
+                      art.name
+                    )}
+                  </span>
                   {art.reviewStatus === 'pending' && <span style={{ color: theme.warning }}>●</span>}
                   {art.reviewStatus === 'approved' && <span style={{ color: theme.success }}>✓</span>}
                   {art.reviewStatus === 'rejected' && <span style={{ color: theme.error }}>!</span>}
@@ -140,7 +165,19 @@ export function ArtifactsTab({
                   gap: '8px',
                 }}
               >
-                <div style={{ fontSize: '12px', fontWeight: 600 }}>{selectedMeta.summary}</div>
+                <div style={{ fontSize: '12px', fontWeight: 600 }}>
+                  {searchQuery ? (
+                    <HighlightText
+                      text={selectedMeta.summary}
+                      query={searchQuery}
+                      active={
+                        clampedIdx >= 0 && visibleArtifacts[clampedIdx]?.id === selectedMeta.id
+                      }
+                    />
+                  ) : (
+                    selectedMeta.summary
+                  )}
+                </div>
                 <span style={badgeStyle(theme.accent)}>{selectedMeta.kind}</span>
               </div>
 

@@ -114,6 +114,14 @@ function countPatchStats(patch: string): { additions: number; deletions: number 
   return { additions, deletions }
 }
 
+function unquoteGitPath(raw: string): string {
+  let value = raw.trim()
+  if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
+    value = value.slice(1, -1).replace(/\\"/g, '"').replace(/\\\\/g, '\\')
+  }
+  return value.replaceAll('\\', '/')
+}
+
 function splitGitDiffByFile(rawDiff: string): Map<string, string> {
   const map = new Map<string, string>()
   if (!rawDiff.trim()) return map
@@ -121,9 +129,30 @@ function splitGitDiffByFile(rawDiff: string): Map<string, string> {
   const chunks = rawDiff.split(/^diff --git /m).filter(Boolean)
   for (const chunk of chunks) {
     const firstLineEnd = chunk.indexOf('\n')
-    const header = firstLineEnd >= 0 ? chunk.slice(0, firstLineEnd) : chunk
-    const match = header.match(/^a\/(.+?) b\/(.+)$/)
-    const path = (match?.[2] ?? match?.[1] ?? '').trim()
+    const header = (firstLineEnd >= 0 ? chunk.slice(0, firstLineEnd) : chunk).replace(/\r$/, '')
+
+    let extracted = ''
+    const plusMatch = chunk.match(/^\+\+\+ (?:"?b\/(.+?)"?)\t?\r?$/m)
+    if (plusMatch?.[1]) {
+      extracted = plusMatch[1]
+    } else {
+      const renameMatch = chunk.match(/^rename to (.+?)\r?$/m)
+      if (renameMatch?.[1]) {
+        extracted = renameMatch[1]
+      } else if (/^\+\+\+ \/dev\/null\r?$/m.test(chunk)) {
+        const minusMatch = chunk.match(/^--- (?:"?a\/(.+?)"?)\t?\r?$/m)
+        if (minusMatch?.[1]) {
+          extracted = minusMatch[1]
+        }
+      }
+    }
+
+    if (!extracted) {
+      const headerMatch = header.match(/^"?a\/(.+?)"? "?b\/(.+?)"?$/)
+      extracted = headerMatch?.[2] ?? headerMatch?.[1] ?? ''
+    }
+
+    const path = unquoteGitPath(extracted)
     if (path) {
       map.set(path, `diff --git ${chunk}`.trimEnd())
     }
@@ -153,8 +182,7 @@ export class HybridDiffEngine {
 
   async detectGitRepo(workspaceRoot: string): Promise<boolean> {
     const absRoot = resolve(workspaceRoot)
-    const cached = this.gitRepoCache.get(absRoot)
-    if (cached !== undefined) return cached
+    if (this.gitRepoCache.get(absRoot) === true) return true
 
     try {
       const { stdout } = await execFileAsync('git', ['rev-parse', '--is-inside-work-tree'], {
@@ -162,10 +190,11 @@ export class HybridDiffEngine {
         timeout: 4000,
       })
       const isRepo = stdout.trim() === 'true'
-      this.gitRepoCache.set(absRoot, isRepo)
+      if (isRepo) this.gitRepoCache.set(absRoot, true)
+      else this.gitRepoCache.delete(absRoot)
       return isRepo
     } catch {
-      this.gitRepoCache.set(absRoot, false)
+      this.gitRepoCache.delete(absRoot)
       return false
     }
   }
@@ -265,11 +294,15 @@ export class HybridDiffEngine {
 
     let statusOut = ''
     try {
-      const res = await execFileAsync('git', ['status', '--porcelain', '-uall'], {
-        cwd: workspaceRoot,
-        timeout: 6000,
-        maxBuffer: 4 * 1024 * 1024,
-      })
+      const res = await execFileAsync(
+        'git',
+        ['-c', 'core.quotepath=false', 'status', '--porcelain', '-uall'],
+        {
+          cwd: workspaceRoot,
+          timeout: 6000,
+          maxBuffer: 4 * 1024 * 1024,
+        },
+      )
       statusOut = res.stdout
     } catch {
       return []
@@ -284,7 +317,7 @@ export class HybridDiffEngine {
       if (filePath.includes(' -> ')) {
         filePath = filePath.split(' -> ').pop()!.trim()
       }
-      filePath = filePath.replace(/^"|"$/g, '').replaceAll('\\', '/')
+      filePath = unquoteGitPath(filePath)
 
       let status: FileDiffStatus = 'M'
       if (xy === '??') status = 'U'
@@ -307,8 +340,8 @@ export class HybridDiffEngine {
       try {
         const diffArgs =
           mode === 'session'
-            ? ['diff', 'HEAD', '--', ...trackedPaths]
-            : ['diff', 'HEAD']
+            ? ['-c', 'core.quotepath=false', 'diff', 'HEAD', '--', ...trackedPaths]
+            : ['-c', 'core.quotepath=false', 'diff', 'HEAD']
         const { stdout } = await execFileAsync('git', diffArgs, {
           cwd: workspaceRoot,
           timeout: 8000,
@@ -318,11 +351,15 @@ export class HybridDiffEngine {
       } catch {
         // Repo might not have HEAD yet (initial commit unborn): fallback to staged + unstaged diff
         try {
-          const { stdout } = await execFileAsync('git', ['diff', '--cached'], {
-            cwd: workspaceRoot,
-            timeout: 8000,
-            maxBuffer: 8 * 1024 * 1024,
-          })
+          const { stdout } = await execFileAsync(
+            'git',
+            ['-c', 'core.quotepath=false', 'diff', '--cached'],
+            {
+              cwd: workspaceRoot,
+              timeout: 8000,
+              maxBuffer: 8 * 1024 * 1024,
+            },
+          )
           diffByFile = splitGitDiffByFile(stdout)
         } catch {
           diffByFile = new Map()

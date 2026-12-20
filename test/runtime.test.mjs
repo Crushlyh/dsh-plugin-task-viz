@@ -625,3 +625,202 @@ test('tracks top-level subagent/start and subagent/end events with prompt enrich
   await host.disposeAll()
   cleanDir(baseDir)
 })
+
+test('git diff supports Chinese and space-containing file paths', async () => {
+  const baseDir = mkdtempSync(join(tmpdir(), 'tv-i18n-base-'))
+  const gitDir = mkdtempSync(join(tmpdir(), 'tv-i18n-git-'))
+
+  execFileSync('git', ['init'], { cwd: gitDir })
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: gitDir })
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: gitDir })
+
+  const zhRel = '中文 目录/说明.md'
+  const spRel = 'hello world.txt'
+  mkdirSync(join(gitDir, '中文 目录'), { recursive: true })
+  writeFileSync(join(gitDir, zhRel), '第一行\n', 'utf8')
+  writeFileSync(join(gitDir, spRel), 'alpha\n', 'utf8')
+  execFileSync('git', ['add', '.'], { cwd: gitDir })
+  execFileSync('git', ['commit', '-m', 'init i18n'], { cwd: gitDir })
+
+  writeFileSync(join(gitDir, zhRel), '第一行\n第二行新增\n', 'utf8')
+  writeFileSync(join(gitDir, spRel), 'alpha\nbeta line\n', 'utf8')
+
+  const host = createMockHost()
+  createTaskVizApply({ defineTool })(host.ctx, { baseDir, diffDebounceMs: 10 })
+  const { diffEngine } = host.getProvided()
+
+  diffEngine.markFileTouched('s-i18n', gitDir, zhRel)
+  diffEngine.markFileTouched('s-i18n', gitDir, spRel)
+  const entries = await diffEngine.refreshDiff('s-i18n', gitDir)
+
+  assert.equal(entries.length, 2)
+  const zhEntry = entries.find((e) => e.path === zhRel)
+  const spEntry = entries.find((e) => e.path === spRel)
+  assert.ok(zhEntry)
+  assert.ok(spEntry)
+  assert.equal(zhEntry.status, 'M')
+  assert.equal(zhEntry.additions, 1)
+  assert.match(zhEntry.patch, /\+第二行新增/)
+  assert.equal(spEntry.status, 'M')
+  assert.equal(spEntry.additions, 1)
+  assert.match(spEntry.patch, /\+beta line/)
+
+  await host.disposeAll()
+  cleanDir(baseDir)
+  cleanDir(gitDir)
+})
+
+test('autoOpenOnReview config is exposed in snapshot and preserved across hydrate', async () => {
+  const baseDir = mkdtempSync(join(tmpdir(), 'tv-auto-open-'))
+  const sessionId = 's-auto-open'
+
+  const host1 = createMockHost()
+  createTaskVizApply({ defineTool })(host1.ctx, { baseDir, autoOpenOnReview: false })
+  const { store: store1 } = host1.getProvided()
+  assert.equal(store1.getSnapshot(sessionId).autoOpenOnReview, false)
+  store1.setFocusExplicit(sessionId, 'Working on task')
+  await store1.flushSession(sessionId)
+  await host1.disposeAll()
+
+  const host2 = createMockHost()
+  createTaskVizApply({ defineTool })(host2.ctx, { baseDir, autoOpenOnReview: false })
+  const hydrated = await host2.getProvided().store.hydrate(sessionId)
+  assert.equal(hydrated.autoOpenOnReview, false)
+  await host2.disposeAll()
+
+  // Changing plugin config overrides stale persisted flag on hydrate
+  const host3 = createMockHost()
+  createTaskVizApply({ defineTool })(host3.ctx, { baseDir, autoOpenOnReview: true })
+  const hydratedOverride = await host3.getProvided().store.hydrate(sessionId)
+  assert.equal(hydratedOverride.autoOpenOnReview, true)
+  await host3.disposeAll()
+
+  cleanDir(baseDir)
+})
+
+test('captures ops_bash ShellStream stdout/stderr, ContentBlock fallback, and aborts inflight shells on turn/end', async () => {
+  const baseDir = mkdtempSync(join(tmpdir(), 'tv-shell-cards-'))
+  const host = createMockHost()
+  createTaskVizApply({ defineTool })(host.ctx, { baseDir })
+  const { store } = host.getProvided()
+  const sessionId = 's-shell'
+
+  // 1. Pre-execute creates a running command entry immediately
+  await host.emitPreExecute({
+    callId: 'call-1',
+    name: 'ops_bash',
+    arguments: {
+      command: 'echo hello\necho warn >&2',
+      description: 'Run smoke command',
+      workdir: '/work/demo',
+    },
+    sessionId,
+  })
+  let snap = store.getSnapshot(sessionId)
+  assert.equal(snap.terminals.length, 1)
+  assert.equal(snap.terminals[0].status, 'running')
+  assert.equal(snap.terminals[0].entries.length, 1)
+  assert.equal(snap.terminals[0].entries[0].status, 'running')
+  assert.equal(snap.terminals[0].entries[0].description, 'Run smoke command')
+
+  // 2. Post-execute settles ops_bash ShellStream object { text } fields in place
+  await host.emitPostExecute(
+    {
+      callId: 'call-1',
+      name: 'ops_bash',
+      arguments: { command: 'echo hello\necho warn >&2', description: 'Run smoke command' },
+      sessionId,
+    },
+    {
+      value: {
+        kind: 'foreground',
+        status: 'completed',
+        exitCode: 0,
+        timedOut: false,
+        aborted: false,
+        stdout: { text: 'hello line 1\nhello line 2\n', truncated: false },
+        stderr: { text: 'warn line\n', truncated: false },
+        diagnostics: { durationMs: 42 },
+      },
+    },
+  )
+  snap = store.getSnapshot(sessionId)
+  assert.equal(snap.terminals[0].entries.length, 1)
+  const e1 = snap.terminals[0].entries[0]
+  assert.equal(e1.status, 'completed')
+  assert.equal(e1.exitCode, 0)
+  assert.equal(e1.durationMs, 42)
+  assert.deepEqual(e1.stdout, ['hello line 1', 'hello line 2'])
+  assert.deepEqual(e1.stderr, ['warn line'])
+
+  // 3. ContentBlock[] fallback when value has no stdout/stderr text
+  await host.emitPreExecute({
+    callId: 'call-2',
+    name: 'bash',
+    arguments: { command: 'false' },
+    sessionId,
+  })
+  await host.emitPostExecute(
+    {
+      callId: 'call-2',
+      name: 'bash',
+      arguments: { command: 'false' },
+      sessionId,
+    },
+    {
+      isError: true,
+      content: [{ type: 'text', text: 'permission denied' }],
+    },
+  )
+  snap = store.getSnapshot(sessionId)
+  const e2 = snap.terminals[0].entries.find((e) => e.id === 'call-2')
+  assert.equal(e2.status, 'failed')
+  assert.deepEqual(e2.stderr, ['permission denied'])
+
+  // 4. Abandoned running shell settles as aborted on turn/end
+  await host.emitPreExecute({
+    callId: 'call-3',
+    name: 'ops_bash',
+    arguments: { command: 'sleep 999', description: 'Long command' },
+    sessionId,
+  })
+  host.emitEvent('session/event', { id: sessionId }, { type: 'turn/end', data: { reason: 'cancelled' } })
+  snap = store.getSnapshot(sessionId)
+  const e3 = snap.terminals[0].entries.find((e) => e.id === 'call-3')
+  assert.equal(e3.status, 'aborted')
+  assert.equal(snap.terminals[0].status, 'exited')
+
+  await host.disposeAll()
+  cleanDir(baseDir)
+})
+
+test('mid-session git init flips isGitRepo from false to true', async () => {
+  const baseDir = mkdtempSync(join(tmpdir(), 'tv-gitinit-base-'))
+  const workDir = mkdtempSync(join(tmpdir(), 'tv-gitinit-work-'))
+  const host = createMockHost()
+  createTaskVizApply({ defineTool })(host.ctx, { baseDir, diffDebounceMs: 10 })
+  const { diffEngine, store } = host.getProvided()
+  const sessionId = 's-gitinit'
+
+  await diffEngine.refreshDiff(sessionId, workDir)
+  assert.equal(store.getSnapshot(sessionId).isGitRepo, false)
+
+  execFileSync('git', ['init'], { cwd: workDir })
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: workDir })
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: workDir })
+  writeFileSync(join(workDir, 'init.txt'), 'v1\n', 'utf8')
+  execFileSync('git', ['add', '.'], { cwd: workDir })
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: workDir })
+  writeFileSync(join(workDir, 'init.txt'), 'v1\nv2\n', 'utf8')
+
+  diffEngine.markFileTouched(sessionId, workDir, 'init.txt')
+  const entries = await diffEngine.refreshDiff(sessionId, workDir)
+  assert.equal(store.getSnapshot(sessionId).isGitRepo, true)
+  assert.equal(entries.length, 1)
+  assert.equal(entries[0].path, 'init.txt')
+  assert.match(entries[0].patch, /\+v2/)
+
+  await host.disposeAll()
+  cleanDir(baseDir)
+  cleanDir(workDir)
+})

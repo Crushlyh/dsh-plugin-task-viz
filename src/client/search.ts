@@ -4,6 +4,7 @@ import type {
   SessionVizSnapshot,
   SubagentNode,
   TaskStep,
+  TerminalCommandEntry,
   TerminalSnapshot,
 } from '../shared/types.js'
 
@@ -119,6 +120,73 @@ export interface TerminalMatchLine {
   text: string
 }
 
+export interface TerminalMatchItem {
+  terminalId: string
+  entryId?: string
+  stream?: 'header' | 'stdout' | 'stderr'
+  lineIndex: number | null
+  lineNumber: number | null
+  globalIndex: number
+}
+
+export function getTerminalEntries(term: TerminalSnapshot): TerminalCommandEntry[] {
+  if (term.entries && term.entries.length > 0) {
+    return term.entries
+  }
+  if (!term.lines || term.lines.length === 0) {
+    return []
+  }
+
+  const legacy: TerminalCommandEntry[] = []
+  let currentCmd: string[] = []
+  let currentOut: string[] = []
+
+  const flush = (): void => {
+    if (currentCmd.length === 0 && currentOut.length === 0) return
+    const cmdText = currentCmd.join('\n').trim() || term.command || term.title
+    const index = legacy.length
+    legacy.push({
+      id: `${term.terminalId}:legacy-${index}`,
+      terminalId: term.terminalId,
+      toolName: term.title,
+      command: cmdText,
+      status: index === 0 ? (term.status === 'running' ? 'running' : 'completed') : 'completed',
+      stdout: currentOut,
+      stderr: [],
+      truncatedStdoutLines: 0,
+      truncatedStderrLines: 0,
+      startedAt: term.updatedAt,
+      endedAt: term.updatedAt,
+    })
+    currentCmd = []
+    currentOut = []
+  }
+
+  for (const rawLine of term.lines) {
+    if (rawLine.startsWith('$ ')) {
+      flush()
+      currentCmd.push(rawLine.slice(2))
+    } else if (currentCmd.length === 0 && legacy.length === 0) {
+      currentOut.push(rawLine)
+    } else {
+      // Preserve multi-line command fragments only when there's no leading "$ " split yet
+      currentOut.push(rawLine)
+    }
+  }
+  flush()
+
+  if (legacy.length > 0) {
+    const last = legacy[legacy.length - 1]!
+    if (term.exitCode !== undefined) {
+      last.exitCode = term.exitCode
+      last.status = term.status === 'running' ? 'running' : term.exitCode === 0 ? 'completed' : 'failed'
+    } else if (term.status === 'running') {
+      last.status = 'running'
+    }
+  }
+  return legacy
+}
+
 export function matchTerminalLines(
   term: TerminalSnapshot,
   query: string,
@@ -133,17 +201,150 @@ export function matchTerminalLines(
   return out
 }
 
+export function entryMatchesQuery(entry: TerminalCommandEntry, query: string): boolean {
+  if (!query) return true
+  if (
+    includesQuery(entry.description, query) ||
+    includesQuery(entry.command, query) ||
+    includesQuery(entry.error, query) ||
+    includesQuery(entry.cwd, query) ||
+    includesQuery(entry.toolName, query)
+  ) {
+    return true
+  }
+  for (const line of entry.stdout) {
+    if (includesQuery(stripAnsi(line), query)) return true
+  }
+  for (const line of entry.stderr) {
+    if (includesQuery(stripAnsi(line), query)) return true
+  }
+  return false
+}
+
 export function filterTerminals(
   terminals: TerminalSnapshot[],
   query: string,
 ): TerminalSnapshot[] {
   if (!query) return terminals
-  return terminals.filter(
-    (term) =>
-      includesQuery(term.title, query) ||
-      includesQuery(term.command, query) ||
-      matchTerminalLines(term, query).length > 0,
-  )
+  return terminals.filter((term) => {
+    if (includesQuery(term.title, query) || includesQuery(term.command, query)) {
+      return true
+    }
+    if (term.entries && term.entries.length > 0) {
+      return term.entries.some((entry) => entryMatchesQuery(entry, query))
+    }
+    return matchTerminalLines(term, query).length > 0
+  })
+}
+
+export function collectTerminalMatches(
+  terminals: TerminalSnapshot[],
+  query: string,
+): TerminalMatchItem[] {
+  if (!query) return []
+  const visible = filterTerminals(terminals, query)
+  const matches: TerminalMatchItem[] = []
+  let globalIndex = 0
+
+  for (const term of visible) {
+    if (term.entries && term.entries.length > 0) {
+      const ordered = [...term.entries].reverse()
+      let terminalEntryHits = 0
+
+      for (const entry of ordered) {
+        let entryLineHits = 0
+
+        for (let i = 0; i < entry.stdout.length; i++) {
+          const clean = stripAnsi(entry.stdout[i] ?? '')
+          if (includesQuery(clean, query)) {
+            matches.push({
+              terminalId: term.terminalId,
+              entryId: entry.id,
+              stream: 'stdout',
+              lineIndex: i,
+              lineNumber: entry.truncatedStdoutLines + i + 1,
+              globalIndex,
+            })
+            globalIndex++
+            entryLineHits++
+            terminalEntryHits++
+          }
+        }
+
+        for (let i = 0; i < entry.stderr.length; i++) {
+          const clean = stripAnsi(entry.stderr[i] ?? '')
+          if (includesQuery(clean, query)) {
+            matches.push({
+              terminalId: term.terminalId,
+              entryId: entry.id,
+              stream: 'stderr',
+              lineIndex: i,
+              lineNumber: entry.truncatedStderrLines + i + 1,
+              globalIndex,
+            })
+            globalIndex++
+            entryLineHits++
+            terminalEntryHits++
+          }
+        }
+
+        if (
+          entryLineHits === 0 &&
+          (includesQuery(entry.description, query) ||
+            includesQuery(entry.command, query) ||
+            includesQuery(entry.error, query) ||
+            includesQuery(entry.cwd, query) ||
+            includesQuery(entry.toolName, query))
+        ) {
+          matches.push({
+            terminalId: term.terminalId,
+            entryId: entry.id,
+            stream: 'header',
+            lineIndex: null,
+            lineNumber: null,
+            globalIndex,
+          })
+          globalIndex++
+          terminalEntryHits++
+        }
+      }
+
+      if (terminalEntryHits === 0) {
+        matches.push({
+          terminalId: term.terminalId,
+          stream: 'header',
+          lineIndex: null,
+          lineNumber: null,
+          globalIndex,
+        })
+        globalIndex++
+      }
+      continue
+    }
+
+    const hits = matchTerminalLines(term, query)
+    if (hits.length > 0) {
+      for (const hit of hits) {
+        matches.push({
+          terminalId: term.terminalId,
+          lineIndex: hit.lineNumber - term.truncatedLines - 1,
+          lineNumber: hit.lineNumber,
+          globalIndex,
+        })
+        globalIndex++
+      }
+    } else {
+      matches.push({
+        terminalId: term.terminalId,
+        lineIndex: null,
+        lineNumber: null,
+        globalIndex,
+      })
+      globalIndex++
+    }
+  }
+
+  return matches
 }
 
 export function countTabSearchMatches(
@@ -162,12 +363,7 @@ export function countTabSearchMatches(
       return collectFileMatches(snapshot.files.entries, query).length
     case 'artifacts':
       return filterArtifacts(snapshot.artifacts, query).length
-    case 'terminals': {
-      const lineHits = snapshot.terminals.reduce(
-        (sum, t) => sum + matchTerminalLines(t, query).length,
-        0,
-      )
-      return lineHits > 0 ? lineHits : filterTerminals(snapshot.terminals, query).length
-    }
+    case 'terminals':
+      return collectTerminalMatches(snapshot.terminals, query).length
   }
 }

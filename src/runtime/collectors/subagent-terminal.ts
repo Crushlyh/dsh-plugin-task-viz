@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import type {
   DshHostContext,
   DshToolExec,
@@ -5,8 +6,10 @@ import type {
   StepStatus,
   SubagentStatus,
   TaskStep,
+  TerminalCommandEntry,
+  TerminalCommandStatus,
 } from '../../shared/types.js'
-import type { TaskVizStore } from '../store.js'
+import { trimCommandStream, type TaskVizStore } from '../store.js'
 import { resolveSessionCwd } from '../session-cwd.js'
 import type { HybridDiffEngine } from './diff-engine.js'
 import { deriveFallbackFocus } from './focus-fallback.js'
@@ -72,36 +75,170 @@ function extractFilePathArg(args?: Record<string, unknown>): string | undefined 
 
 function extractShellCommand(args?: Record<string, unknown>): string | undefined {
   if (!args) return undefined
-  for (const key of ['command', 'CommandLine', 'cmd', 'script', 'input']) {
+  for (const key of ['command', 'CommandLine', 'cmd', 'script', 'input', 'scriptPath']) {
     const val = args[key]
     if (typeof val === 'string' && val.trim() !== '') return val.trim()
   }
   return undefined
 }
 
-function extractTerminalText(result?: DshToolResult): { text: string; exitCode?: number } {
-  if (!result) return { text: '' }
-  const val = result.value
-  let exitCode: number | undefined
-  let text = ''
+function extractShellDescription(args?: Record<string, unknown>): string | undefined {
+  if (!args) return undefined
+  for (const key of ['description', 'label', 'title']) {
+    const val = args[key]
+    if (typeof val === 'string' && val.trim() !== '') return clipSingleLine(val, 120)
+  }
+  return undefined
+}
 
+function extractShellCwd(args?: Record<string, unknown>, fallback?: string): string | undefined {
+  if (args) {
+    for (const key of ['workdir', 'cwd', 'workingDirectory']) {
+      const val = args[key]
+      if (typeof val === 'string' && val.trim() !== '') return val.trim()
+    }
+  }
+  return fallback && fallback.trim() !== '' ? fallback.trim() : undefined
+}
+
+function extractShellTerminalId(args?: Record<string, unknown>): string {
+  if (args) {
+    for (const key of ['terminalId', 'jobId']) {
+      const val = args[key]
+      if (typeof val === 'string' && val.trim() !== '') return val.trim()
+    }
+  }
+  return 'shell-main'
+}
+
+function readStreamField(val: unknown): string {
+  if (typeof val === 'string') return val
+  if (val && typeof val === 'object') {
+    const text = (val as Record<string, unknown>)['text']
+    if (typeof text === 'string') return text
+  }
+  return ''
+}
+
+function extractContentBlockText(content: unknown): string {
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  const parts: string[] = []
+  for (const block of content) {
+    if (block && typeof block === 'object') {
+      const rec = block as Record<string, unknown>
+      if (rec['type'] === 'text' && typeof rec['text'] === 'string') {
+        parts.push(rec['text'])
+      }
+    }
+  }
+  return parts.join('\n')
+}
+
+interface ExtractedTerminalOutcome {
+  stdout: string
+  stderr: string
+  exitCode?: number | null
+  signal?: string | null
+  timedOut?: boolean
+  aborted?: boolean
+  durationMs?: number
+  cwd?: string
+  error?: string
+  status: TerminalCommandStatus
+}
+
+function extractTerminalOutcome(result?: DshToolResult): ExtractedTerminalOutcome {
+  let stdout = ''
+  let stderr = ''
+  let exitCode: number | null | undefined
+  let signal: string | null | undefined
+  let timedOut = false
+  let aborted = false
+  let durationMs: number | undefined
+  let cwd: string | undefined
+  let error: string | undefined
+  let rawStatus: string | undefined
+
+  const val = result?.value
   if (typeof val === 'string') {
-    text = val
+    stdout = val
   } else if (val && typeof val === 'object') {
     const rec = val as Record<string, unknown>
-    if (typeof rec['exitCode'] === 'number') exitCode = rec['exitCode']
-    else if (typeof rec['code'] === 'number') exitCode = rec['code']
-    const parts: string[] = []
-    if (typeof rec['output'] === 'string') parts.push(rec['output'])
-    if (typeof rec['stdout'] === 'string') parts.push(rec['stdout'])
-    if (typeof rec['stderr'] === 'string' && rec['stderr'].trim()) parts.push(rec['stderr'])
-    text = parts.join('\n')
+    if (typeof rec['status'] === 'string') rawStatus = rec['status']
+    if (typeof rec['exitCode'] === 'number' || rec['exitCode'] === null) {
+      exitCode = rec['exitCode'] as number | null
+    } else if (typeof rec['code'] === 'number') {
+      exitCode = rec['code']
+    }
+    if (typeof rec['signal'] === 'string' || rec['signal'] === null) {
+      signal = rec['signal'] as string | null
+    }
+    if (rec['timedOut'] === true) timedOut = true
+    if (rec['aborted'] === true || rec['cancelled'] === true) aborted = true
+
+    const diag = rec['diagnostics'] as Record<string, unknown> | undefined
+    if (typeof diag?.['durationMs'] === 'number') {
+      durationMs = diag['durationMs']
+    } else if (typeof rec['durationMs'] === 'number') {
+      durationMs = rec['durationMs']
+    }
+
+    if (typeof rec['cwd'] === 'string' && rec['cwd'].trim()) cwd = rec['cwd'].trim()
+    else if (typeof rec['resolvedFrom'] === 'string' && rec['resolvedFrom'].trim()) {
+      cwd = rec['resolvedFrom'].trim()
+    }
+
+    const failure = rec['failure'] as Record<string, unknown> | undefined
+    if (typeof rec['error'] === 'string' && rec['error'].trim()) {
+      error = rec['error'].trim()
+    } else if (typeof failure?.['message'] === 'string' && failure['message'].trim()) {
+      error = failure['message'].trim()
+    }
+
+    stdout = readStreamField(rec['stdout'])
+    stderr = readStreamField(rec['stderr'])
+    if (!stdout && typeof rec['output'] === 'string') {
+      stdout = rec['output']
+    }
+    if (!stdout && rec['kind'] === 'background' && typeof rec['jobId'] === 'string') {
+      const label = typeof rec['label'] === 'string' && rec['label'].trim() ? `: ${rec['label'].trim()}` : ''
+      stdout = `[background job ${rec['jobId']}${label}]`
+    }
   }
 
-  if (!text && typeof result.content === 'string') {
-    text = result.content
+  if (!stdout && !stderr) {
+    const fallback = extractContentBlockText(result?.content)
+    if (fallback) {
+      if (result?.isError) stderr = fallback
+      else stdout = fallback
+    }
   }
-  return { text, ...(exitCode !== undefined ? { exitCode } : {}) }
+
+  let status: TerminalCommandStatus = 'completed'
+  if (timedOut) status = 'timed_out'
+  else if (aborted) status = 'aborted'
+  else if (
+    result?.isError ||
+    (typeof exitCode === 'number' && exitCode !== 0) ||
+    Boolean(error) ||
+    rawStatus === 'failed'
+  ) {
+    status = 'failed'
+  }
+
+  return {
+    stdout,
+    stderr,
+    ...(exitCode !== undefined ? { exitCode } : {}),
+    ...(signal !== undefined ? { signal } : {}),
+    ...(timedOut ? { timedOut: true } : {}),
+    ...(aborted ? { aborted: true } : {}),
+    ...(durationMs !== undefined ? { durationMs } : {}),
+    ...(cwd ? { cwd } : {}),
+    ...(error ? { error } : {}),
+    status,
+  }
 }
 
 function mapTodoStatus(raw: unknown): StepStatus {
@@ -212,6 +349,41 @@ export function installLifecycleCollectors(
   const pendingSubagents = new Map<string, Array<{ role?: string; focus?: string; createdAt: number }>>()
   const PENDING_TTL_MS = 60_000
 
+  interface InflightShellEntry {
+    sessionId: string
+    terminalId: string
+    toolName: string
+    entry: TerminalCommandEntry
+  }
+  const inflightByCallId = new Map<string, InflightShellEntry>()
+  const inflightFallbackQueues = new Map<string, string[]>()
+
+  function abortInflightShells(sessionId: string): void {
+    const now = Date.now()
+    for (const [key, item] of inflightByCallId) {
+      if (item.sessionId !== sessionId) continue
+      inflightByCallId.delete(key)
+      const qKey = `${item.sessionId}:${item.toolName}`
+      const q = inflightFallbackQueues.get(qKey)
+      if (q) {
+        const nextQ = q.filter((id) => id !== key)
+        if (nextQ.length > 0) inflightFallbackQueues.set(qKey, nextQ)
+        else inflightFallbackQueues.delete(qKey)
+      }
+      store.upsertTerminalCommand(sessionId, {
+        terminalId: item.terminalId,
+        title: item.toolName,
+        entry: {
+          ...item.entry,
+          status: 'aborted',
+          aborted: true,
+          endedAt: now,
+          durationMs: Math.max(0, now - item.entry.startedAt),
+        },
+      })
+    }
+  }
+
   function pruneAndGetQueue(sessionId: string) {
     const now = Date.now()
     const list = (pendingSubagents.get(sessionId) ?? []).filter((x) => now - x.createdAt <= PENDING_TTL_MS)
@@ -247,6 +419,36 @@ export function installLifecycleCollectors(
           if (targetPath) {
             await diffEngine.capturePreWriteBaseline(sessionId, workspaceRoot, targetPath)
           }
+        } else if (SHELL_TOOLS.has(toolName)) {
+          const callId = typeof exec.callId === 'string' && exec.callId.trim() ? exec.callId.trim() : undefined
+          const entryId = callId ?? randomUUID()
+          const terminalId = extractShellTerminalId(exec.arguments)
+          const command = extractShellCommand(exec.arguments) ?? toolName
+          const description = extractShellDescription(exec.arguments)
+          const cwd = extractShellCwd(exec.arguments, workspaceRoot)
+          const startedAt = Date.now()
+          const entry: TerminalCommandEntry = {
+            id: entryId,
+            terminalId,
+            toolName,
+            ...(description ? { description } : {}),
+            command,
+            ...(cwd ? { cwd } : {}),
+            status: 'running',
+            stdout: [],
+            stderr: [],
+            truncatedStdoutLines: 0,
+            truncatedStderrLines: 0,
+            startedAt,
+          }
+          inflightByCallId.set(entryId, { sessionId, terminalId, toolName, entry })
+          if (!callId) {
+            const qKey = `${sessionId}:${toolName}`
+            const q = inflightFallbackQueues.get(qKey) ?? []
+            q.push(entryId)
+            inflightFallbackQueues.set(qKey, q)
+          }
+          store.upsertTerminalCommand(sessionId, { terminalId, title: toolName, entry })
         }
       }
       return next()
@@ -276,20 +478,59 @@ export function installLifecycleCollectors(
           const targetPath = extractFilePathArg(exec.arguments)
           diffEngine.markFileTouched(sessionId, workspaceRoot, targetPath)
         } else if (SHELL_TOOLS.has(toolName)) {
-          const cmd = extractShellCommand(exec.arguments)
-          const { text, exitCode } = extractTerminalText(result)
-          const terminalId =
-            typeof exec.arguments?.['terminalId'] === 'string'
-              ? exec.arguments['terminalId']
-              : 'shell-main'
-          const header = cmd ? `$ ${cmd}\n` : ''
-          store.appendTerminalOutput(sessionId, {
+          const callId = typeof exec.callId === 'string' && exec.callId.trim() ? exec.callId.trim() : undefined
+          let inflight: InflightShellEntry | undefined
+          if (callId) {
+            inflight = inflightByCallId.get(callId)
+            if (inflight) inflightByCallId.delete(callId)
+          } else {
+            const qKey = `${sessionId}:${toolName}`
+            const q = inflightFallbackQueues.get(qKey)
+            const fallbackId = q?.shift()
+            if (q && q.length === 0) inflightFallbackQueues.delete(qKey)
+            if (fallbackId) {
+              inflight = inflightByCallId.get(fallbackId)
+              if (inflight) inflightByCallId.delete(fallbackId)
+            }
+          }
+
+          const terminalId = inflight?.terminalId ?? extractShellTerminalId(exec.arguments)
+          const command = inflight?.entry.command ?? extractShellCommand(exec.arguments) ?? toolName
+          const description = inflight?.entry.description ?? extractShellDescription(exec.arguments)
+          const outcome = extractTerminalOutcome(result)
+          const cwd = outcome.cwd ?? inflight?.entry.cwd ?? extractShellCwd(exec.arguments, workspaceRoot)
+          const startedAt = inflight?.entry.startedAt ?? Date.now()
+          const endedAt = Date.now()
+          const durationMs = outcome.durationMs ?? Math.max(0, endedAt - startedAt)
+          const stdoutTrimmed = trimCommandStream(outcome.stdout)
+          const stderrTrimmed = trimCommandStream(outcome.stderr)
+
+          const settledEntry: TerminalCommandEntry = {
+            id: inflight?.entry.id ?? callId ?? randomUUID(),
+            terminalId,
+            toolName,
+            ...(description ? { description } : {}),
+            command,
+            ...(cwd ? { cwd } : {}),
+            status: outcome.status,
+            ...(outcome.exitCode !== undefined ? { exitCode: outcome.exitCode } : {}),
+            ...(outcome.signal !== undefined ? { signal: outcome.signal } : {}),
+            ...(outcome.timedOut ? { timedOut: true } : {}),
+            ...(outcome.aborted ? { aborted: true } : {}),
+            stdout: stdoutTrimmed.lines,
+            stderr: stderrTrimmed.lines,
+            truncatedStdoutLines: stdoutTrimmed.truncatedLines,
+            truncatedStderrLines: stderrTrimmed.truncatedLines,
+            startedAt,
+            endedAt,
+            durationMs,
+            ...(outcome.error ? { error: outcome.error } : {}),
+          }
+
+          store.upsertTerminalCommand(sessionId, {
             terminalId,
             title: toolName,
-            ...(cmd ? { command: cmd } : {}),
-            chunk: `${header}${text}`,
-            status: 'exited',
-            ...(exitCode !== undefined ? { exitCode } : {}),
+            entry: settledEntry,
           })
           diffEngine.scheduleRefresh(sessionId, workspaceRoot)
         }
@@ -307,6 +548,7 @@ export function installLifecycleCollectors(
       const data = (event['data'] as Record<string, unknown> | undefined) ?? event
 
       if (type === 'turn/end') {
+        abortInflightShells(sessionId)
         store.markTurnIdle(sessionId)
         return
       }
@@ -397,6 +639,7 @@ export function installLifecycleCollectors(
 
     const offTurnStopping = ctx.on('agent/turn-stopping', (payload: unknown) => {
       const sessionId = resolveSessionId(payload)
+      abortInflightShells(sessionId)
       store.markTurnIdle(sessionId)
     })
 

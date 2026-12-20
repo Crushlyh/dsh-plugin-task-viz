@@ -64,6 +64,30 @@ export interface SubagentNode {
   error?: string
 }
 
+export type TerminalCommandStatus = 'running' | 'completed' | 'failed' | 'timed_out' | 'aborted'
+
+export interface TerminalCommandEntry {
+  id: string
+  terminalId: string
+  toolName: string
+  description?: string
+  command: string
+  cwd?: string
+  status: TerminalCommandStatus
+  exitCode?: number | null
+  signal?: string | null
+  timedOut?: boolean
+  aborted?: boolean
+  stdout: string[]
+  stderr: string[]
+  truncatedStdoutLines: number
+  truncatedStderrLines: number
+  startedAt: number
+  endedAt?: number
+  durationMs?: number
+  error?: string
+}
+
 export interface TerminalSnapshot {
   terminalId: string
   title: string
@@ -72,6 +96,8 @@ export interface TerminalSnapshot {
   exitCode?: number
   lines: string[]
   truncatedLines: number
+  entries?: TerminalCommandEntry[]
+  truncatedEntries?: number
   updatedAt: number
 }
 
@@ -97,6 +123,7 @@ export interface SessionVizSnapshot {
   sessionId: string
   workspaceRoot: string
   isGitRepo: boolean
+  autoOpenOnReview?: boolean
   seq: number
   updatedAt: number
   focus: FocusState
@@ -133,6 +160,21 @@ export type VizDeltaEvent =
         exitCode?: number
         lines: string[]
         truncatedLines: number
+        updatedAt: number
+      }
+    }
+  | {
+      sessionId: string
+      seq: number
+      type: 'terminal.command.upserted'
+      payload: {
+        terminalId: string
+        title: string
+        command?: string
+        status: 'running' | 'exited'
+        exitCode?: number
+        entry: TerminalCommandEntry
+        truncatedEntries: number
         updatedAt: number
       }
     }
@@ -218,6 +260,8 @@ export interface DshAgentLike {
 }
 
 export interface DshToolExec {
+  callId?: string
+  rootCallId?: string
   name: string
   arguments?: Record<string, unknown>
   agent?: DshAgentLike

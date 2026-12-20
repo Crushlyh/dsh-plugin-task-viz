@@ -1,6 +1,8 @@
+import { useEffect, useRef, useState } from 'react'
 import type { SessionVizSnapshot, StepStatus, SubagentStatus } from '../../shared/types.js'
 import { filterSteps, filterSubagents } from '../search.js'
 import { badgeStyle, theme } from '../theme.js'
+import { HighlightText } from './HighlightText.js'
 
 const STEP_GLYPH: Record<StepStatus, { icon: string; color: string }> = {
   done: { icon: '✓', color: theme.success },
@@ -17,8 +19,8 @@ const SUBAGENT_COLOR: Record<SubagentStatus, string> = {
   failed: theme.error,
 }
 
-function formatDuration(startedAt: number, endedAt?: number): string {
-  const ms = Math.max(0, (endedAt ?? Date.now()) - startedAt)
+function formatDuration(startedAt: number, endedAt?: number, now = Date.now()): string {
+  const ms = Math.max(0, (endedAt ?? now) - startedAt)
   if (ms < 1000) return `${ms}ms`
   const sec = Math.floor(ms / 1000)
   if (sec < 60) return `${sec}s`
@@ -28,9 +30,11 @@ function formatDuration(startedAt: number, endedAt?: number): string {
 export function ProgressTab({
   snapshot,
   searchQuery = '',
+  activeMatchIndex = 0,
 }: {
   snapshot: SessionVizSnapshot
   searchQuery?: string
+  activeMatchIndex?: number
 }) {
   const { focus, steps, subagents } = snapshot
   const visibleSteps = filterSteps(steps, searchQuery)
@@ -40,8 +44,39 @@ export function ProgressTab({
   const allStepsDone =
     steps.length > 0 && steps.every((s) => s.status === 'done' || s.status === 'skipped')
 
+  const hasRunningSubagent = subagents.some(
+    (s) => s.endedAt === undefined && (s.status === 'running' || s.status === 'waiting'),
+  )
+  const [now, setNow] = useState(() => Date.now())
+  useEffect(() => {
+    if (!hasRunningSubagent) return
+    setNow(Date.now())
+    const timer = setInterval(() => {
+      setNow(Date.now())
+    }, 1000)
+    return () => clearInterval(timer)
+  }, [hasRunningSubagent])
+
+  const totalMatches = visibleSteps.length + visibleSubagents.length
+  const clampedIdx =
+    searchQuery && totalMatches > 0
+      ? ((activeMatchIndex % totalMatches) + totalMatches) % totalMatches
+      : -1
+  const containerRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    if (!searchQuery || clampedIdx < 0) return
+    const raf = requestAnimationFrame(() => {
+      const target = containerRef.current?.querySelector<HTMLElement>(
+        `[data-progress-match-idx="${clampedIdx}"]`,
+      )
+      target?.scrollIntoView({ behavior: 'auto', block: 'center' })
+    })
+    return () => cancelAnimationFrame(raf)
+  }, [searchQuery, clampedIdx, totalMatches])
+
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+    <div ref={containerRef} style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
       {/* Live Focus Card */}
       <section
         style={{
@@ -131,21 +166,33 @@ export function ProgressTab({
           <ul style={{ listStyle: 'none', padding: 0, margin: 0, display: 'flex', flexDirection: 'column', gap: '6px' }}>
             {visibleSteps.map((step, idx) => {
               const glyph = STEP_GLYPH[step.status]
+              const isActive = searchQuery !== '' && idx === clampedIdx
               return (
                 <li
                   key={`${idx}-${step.title}`}
+                  data-progress-match-idx={searchQuery ? idx : undefined}
                   style={{
                     display: 'flex',
                     alignItems: 'flex-start',
                     gap: '8px',
                     fontSize: '12px',
+                    padding: isActive ? '2px 6px' : undefined,
+                    borderRadius: '4px',
+                    backgroundColor: isActive ? 'rgba(245, 165, 36, 0.16)' : undefined,
+                    boxShadow: isActive ? `inset 3px 0 0 ${theme.warning}` : undefined,
                     color: step.status === 'done' || step.status === 'skipped' ? theme.textSecondary : theme.textPrimary,
                   }}
                 >
                   <span style={{ color: glyph.color, fontWeight: 700, width: '14px', flexShrink: 0 }}>
                     {glyph.icon}
                   </span>
-                  <span style={{ flex: 1, lineHeight: 1.4 }}>{step.title}</span>
+                  <span style={{ flex: 1, lineHeight: 1.4 }}>
+                    {searchQuery ? (
+                      <HighlightText text={step.title} query={searchQuery} active={isActive} />
+                    ) : (
+                      step.title
+                    )}
+                  </span>
                 </li>
               )
             })}
@@ -189,34 +236,53 @@ export function ProgressTab({
           </div>
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-            {visibleSubagents.map((sub) => (
-              <div
-                key={sub.taskId}
-                style={{
-                  padding: '8px 10px',
-                  borderRadius: '6px',
-                  backgroundColor: theme.bgLayer2,
-                  border: `1px solid ${theme.border}`,
-                }}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
-                  <span style={{ fontSize: '12px', fontWeight: 600 }}>{sub.role}</span>
-                  <span style={badgeStyle(SUBAGENT_COLOR[sub.status])}>
-                    {sub.status} · {formatDuration(sub.startedAt, sub.endedAt)}
-                  </span>
+            {visibleSubagents.map((sub, idx) => {
+              const matchIdx = visibleSteps.length + idx
+              const isActive = searchQuery !== '' && matchIdx === clampedIdx
+              return (
+                <div
+                  key={sub.taskId}
+                  data-progress-match-idx={searchQuery ? matchIdx : undefined}
+                  style={{
+                    padding: '8px 10px',
+                    borderRadius: '6px',
+                    backgroundColor: isActive ? 'rgba(245, 165, 36, 0.12)' : theme.bgLayer2,
+                    border: `1px solid ${isActive ? theme.warning : theme.border}`,
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
+                    <span style={{ fontSize: '12px', fontWeight: 600 }}>
+                      {searchQuery ? (
+                        <HighlightText text={sub.role} query={searchQuery} active={isActive} />
+                      ) : (
+                        sub.role
+                      )}
+                    </span>
+                    <span style={badgeStyle(SUBAGENT_COLOR[sub.status])}>
+                      {sub.status} · {formatDuration(sub.startedAt, sub.endedAt, now)}
+                    </span>
+                  </div>
+                  {sub.focus && (
+                    <div style={{ marginTop: '4px', fontSize: '11px', color: theme.textSecondary }}>
+                      {searchQuery ? (
+                        <HighlightText text={sub.focus} query={searchQuery} active={isActive} />
+                      ) : (
+                        sub.focus
+                      )}
+                    </div>
+                  )}
+                  {sub.error && (
+                    <div style={{ marginTop: '4px', fontSize: '11px', color: theme.error }}>
+                      {searchQuery ? (
+                        <HighlightText text={sub.error} query={searchQuery} active={isActive} />
+                      ) : (
+                        sub.error
+                      )}
+                    </div>
+                  )}
                 </div>
-                {sub.focus && (
-                  <div style={{ marginTop: '4px', fontSize: '11px', color: theme.textSecondary }}>
-                    {sub.focus}
-                  </div>
-                )}
-                {sub.error && (
-                  <div style={{ marginTop: '4px', fontSize: '11px', color: theme.error }}>
-                    {sub.error}
-                  </div>
-                )}
-              </div>
-            ))}
+              )
+            })}
           </div>
         )}
       </section>

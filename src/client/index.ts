@@ -158,25 +158,31 @@ export function apply(ctx: DshClientContext): void {
       currentSub?.dispose()
       currentSub = undefined
       if (!sid) return
+      let shouldAutoOpen = true
       currentSub = subscribeSessionViz(sid, {
         onSnapshot: (snap) => {
+          shouldAutoOpen = snap.autoOpenOnReview ?? true
           const nextReviewId = snap.pendingReview?.reviewId
           if (nextReviewId && nextReviewId !== activeReviewId) {
             activeReviewId = nextReviewId
-            right.openTab(OVERVIEW_KIND, {
-              params: { sessionId: sid, initialTab: 'artifacts' },
-              revealIfOpened: true,
-            })
+            if (shouldAutoOpen) {
+              right.openTab(OVERVIEW_KIND, {
+                params: { sessionId: sid, initialTab: 'artifacts' },
+                revealIfOpened: true,
+              })
+            }
           }
         },
         onDelta: (event) => {
           if (event.type === 'review.changed' && event.payload) {
             if (event.payload.reviewId !== activeReviewId) {
               activeReviewId = event.payload.reviewId
-              right.openTab(OVERVIEW_KIND, {
-                params: { sessionId: sid, initialTab: 'artifacts' },
-                revealIfOpened: true,
-              })
+              if (shouldAutoOpen) {
+                right.openTab(OVERVIEW_KIND, {
+                  params: { sessionId: sid, initialTab: 'artifacts' },
+                  revealIfOpened: true,
+                })
+              }
             }
           }
         },

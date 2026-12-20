@@ -58,9 +58,12 @@ dsh plugin --profile desktop add .
 | `maxSteps` | `12` | `update_steps` 允许的最大步骤数 |
 | `diffDebounceMs` | `300` | 文件变更 Diff 刷新的防抖窗口（ms） |
 | `snapshotDebounceMs` | `250` | JSON 快照原子落盘的防抖窗口（ms） |
+| `maxPatchBytes` | `204800` | 单文件内联 Diff Patch 截断上限（字节） |
+| `maxSnapshotBytes` | `524288` | 写前快照对比允许的最大单文件体积（字节） |
 | `terminalMaxLines` | `500` | 单终端环形缓冲区最大保留行数 |
 | `terminalMaxBytes` | `204800` | 单终端环形缓冲区最大字节数 |
 | `headlessReviewPolicy` | `'fail-fast'` | 无 UI / TTY 时的默认审阅策略（`'fail-fast'` 或 `'auto-approve'`） |
+| `autoOpenOnReview` | `true` | 触发审阅门禁时是否自动打开右侧 Artifacts 面板 |
 | `enablePromptHook` | `true` | 是否向系统提示词注入简洁的任务进度汇报指引 |
 
 ## 开发与校验

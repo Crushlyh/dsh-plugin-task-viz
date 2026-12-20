@@ -58,9 +58,12 @@ To use all task visualization tools and terminal capture out of the box, switch 
 | `maxSteps` | `12` | Maximum checklist items accepted by `update_steps` |
 | `diffDebounceMs` | `300` | Debounce window for refreshing file diffs |
 | `snapshotDebounceMs` | `250` | Debounce window for atomic JSON snapshot writes |
+| `maxPatchBytes` | `204800` | Maximum inline diff patch size in bytes before truncation |
+| `maxSnapshotBytes` | `524288` | Maximum file size in bytes eligible for pre-write snapshot diff |
 | `terminalMaxLines` | `500` | Ring buffer line cap per terminal |
 | `terminalMaxBytes` | `204800` | Ring buffer byte cap per terminal |
 | `headlessReviewPolicy` | `'fail-fast'` | `'fail-fast'` or `'auto-approve'` when no UI/TTY exists |
+| `autoOpenOnReview` | `true` | Auto-open the right sidebar Artifacts tab when a review gate triggers |
 | `enablePromptHook` | `true` | Inject concise progress-reporting rules into system prompt |
 
 ## Development & Verification
