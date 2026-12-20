@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## 0.1.1 - 2026-12-20
 
 ### Fixed
 - Capture `ops_bash` structured `ShellStream` (`stdout.text` / `stderr.text`) and DSH `ContentBlock[]` outputs in `src/runtime/collectors/subagent-terminal.ts`, plus settle abandoned `running` shell calls on `turn/end` / `agent/turn-stopping`.

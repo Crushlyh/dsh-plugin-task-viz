@@ -20,10 +20,10 @@
 
 ```bash
 # Desktop 配置
-dsh plugin --profile desktop add https://github.com/Crushlyh/dsh-plugin-task-viz/releases/download/v0.1.0/dsh-plugin-task-viz-0.1.0.tgz
+dsh plugin --profile desktop add https://github.com/Crushlyh/dsh-plugin-task-viz/releases/download/v0.1.1/dsh-plugin-task-viz-0.1.1.tgz
 
 # Web 配置
-dsh plugin --profile web add https://github.com/Crushlyh/dsh-plugin-task-viz/releases/download/v0.1.0/dsh-plugin-task-viz-0.1.0.tgz
+dsh plugin --profile web add https://github.com/Crushlyh/dsh-plugin-task-viz/releases/download/v0.1.1/dsh-plugin-task-viz-0.1.1.tgz
 ```
 
 ### 方式二：直接从 GitHub 安装

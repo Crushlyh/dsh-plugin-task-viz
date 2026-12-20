@@ -20,10 +20,10 @@ Standalone Antigravity-style task execution visualization plugin for **DeepSeek 
 
 ```bash
 # Desktop profile
-dsh plugin --profile desktop add https://github.com/Crushlyh/dsh-plugin-task-viz/releases/download/v0.1.0/dsh-plugin-task-viz-0.1.0.tgz
+dsh plugin --profile desktop add https://github.com/Crushlyh/dsh-plugin-task-viz/releases/download/v0.1.1/dsh-plugin-task-viz-0.1.1.tgz
 
 # Web profile
-dsh plugin --profile web add https://github.com/Crushlyh/dsh-plugin-task-viz/releases/download/v0.1.0/dsh-plugin-task-viz-0.1.0.tgz
+dsh plugin --profile web add https://github.com/Crushlyh/dsh-plugin-task-viz/releases/download/v0.1.1/dsh-plugin-task-viz-0.1.1.tgz
 ```
 
 ### Option B: Install directly from GitHub
