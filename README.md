@@ -14,6 +14,88 @@ Standalone Antigravity-style task execution visualization plugin for **DeepSeek 
   4. **Terminals**: Fixed-capacity ring buffer (`500` lines / `200 KB` per terminal) with truncation counters.
 - **Zero-Config Graceful Degradation**: Works across **Web**, **Electron Desktop** (`dsh-app://app/`), **CLI** (compact stderr updates + TTY prompt), and **Headless** (`fail-fast` or `auto-approve`).
 
+## Screenshots
+
+| Progress & Inline Dock | Hybrid Diff & Cross-Tab Search |
+| :---: | :---: |
+| ![Progress & Inline Dock](assets/screenshots/progress-inline-dock.png) | ![Hybrid Diff & Cross-Tab Search](assets/screenshots/files-diff.png) |
+| **Artifacts & Review Gate** | **Command-Card Terminals** |
+| ![Artifacts & Review Gate](assets/screenshots/artifacts-review.png) | ![Command-Card Terminals](assets/screenshots/terminals-cards.png) |
+
+## Usage Guide
+
+### 1. Where It Appears in DSH
+
+- **Inline Dock (`conversation.input.dock`)**: Automatically appears right above the composer during active turns, showing the current phase focus, expandable checklist (`步骤 X/Y`), or pending review badge; auto-hides when idle.
+- **Session Header Button (`conversation.session.header.utilities`)**: Click **`Task Viz`** in the top-right header anytime to open the overview panel.
+- **Right Overview Panel (`sidebar.right.pane.tab`)**: A 4-in-1 panel with **Progress**, **Files**, **Artifacts**, and **Terminals**. It opens automatically on the Artifacts tab when a review gate triggers (unless `autoOpenOnReview: false`).
+
+### 2. Agent Tools & Automatic Passive Capture
+
+When using the **`standard`** or **`cordis`** Agent Preset, the plugin exposes three tools to the model (plus concise prompt guidance when `enablePromptHook: true`):
+
+#### `update_focus` — Live phase headline (3–8 words)
+```json
+{
+  "focus": "Refactoring terminal command cards"
+}
+```
+
+#### `update_steps` — Full ordered checklist (up to `maxSteps`, default 12)
+```json
+{
+  "steps": [
+    { "title": "Inspect ops_bash result schema", "status": "done" },
+    { "title": "Redesign TerminalsTab cards", "status": "in_progress" },
+    { "title": "Run typecheck, build, and tests", "status": "pending" }
+  ]
+}
+```
+Supported statuses: `pending`, `in_progress`, `done`, `skipped`, `failed`.
+
+#### `write_artifact` — Deliverables & human review gate
+```json
+{
+  "name": "implementation_plan.md",
+  "kind": "plan",
+  "summary": "Terminals tab command-card redesign & output capture fix.",
+  "content": "# Plan\n\n...",
+  "requestFeedback": true
+}
+```
+Supported kinds: `plan`, `walkthrough`, `report`, `diagram`, `html` (`html` renders inside a sandboxed `<iframe>` with no `allow-same-origin`). When `requestFeedback: true`, execution pauses until you click **Approve** or **Request Changes** with optional feedback.
+
+Even if the model does not call these tools explicitly, the plugin automatically captures:
+- Fallback focus derived from active tool calls.
+- Passive `todo_write` checklists (until `update_steps` takes authority).
+- Git diffs (including Chinese/space paths and mid-session `git init`) or non-Git pre-write snapshots.
+- Real-time DSH subagents (`subagent/start` & `subagent/end`) with live ticking duration.
+- Shell commands (`ops_bash`, `bash`, `pwsh`, etc.) as structured cards with `stdout`/`stderr`, exit code, and duration.
+
+### 3. Interactive Controls & Shortcuts
+
+- **Cross-Tab Search**: Type in the top search bar of the right panel.
+  - `Enter` / `↓`: Jump to next match (auto-switches terminals and auto-expands matched file diffs / command cards).
+  - `Shift+Enter` / `↑`: Jump to previous match.
+  - `Esc`: Clear search query.
+- **Files Tab**: Toggle between **Session** changes and full **Workspace** uncommitted Git diff, or click **Refresh**.
+- **Terminals Tab**: Filter by **All / Running / Failed**, toggle **Word Wrap** vs horizontal scroll, **Expand All / Collapse All**, expand long multi-line commands inline, and one-click **Copy Command / Copy Output**.
+
+### 4. Customizing Configuration (`cordis.patch.yml`)
+
+Add a `config:` block under the `task-viz` entry in your profile's `cordis.patch.yml`:
+
+```yaml
+- id: task-viz
+  name: 'dsh-plugin-task-viz'
+  config:
+    autoOpenOnReview: true
+    headlessReviewPolicy: 'fail-fast'
+    maxSteps: 12
+    terminalMaxLines: 500
+    enablePromptHook: true
+```
+
 ## Installation
 
 ### Option A: Install prebuilt tarball from GitHub Releases (Recommended)

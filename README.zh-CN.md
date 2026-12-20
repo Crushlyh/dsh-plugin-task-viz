@@ -14,6 +14,88 @@
   4. **终端（Terminals）**：固定容量环形缓冲区（单终端默认上限 `500` 行 / `200 KB`）并统计截断行数。
 - **零配置多端降级**：自动适配 **Web**、**Electron Desktop**（`dsh-app://app/`）、**CLI**（精简 stderr 进度与 TTY 交互确认）以及 **Headless**（`fail-fast` / `auto-approve`）。
 
+## 界面预览
+
+| 进度与内联步骤清单（Inline Dock） | 混合 Diff 与跨 Tab 搜索高亮 |
+| :---: | :---: |
+| ![进度与内联步骤清单](assets/screenshots/progress-inline-dock.png) | ![混合 Diff 与跨 Tab 搜索高亮](assets/screenshots/files-diff.png) |
+| **产物预览与审阅门禁（Artifacts）** | **命令卡片式终端监控（Terminals）** |
+| ![产物预览与审阅门禁](assets/screenshots/artifacts-review.png) | ![命令卡片式终端监控](assets/screenshots/terminals-cards.png) |
+
+## 使用指南
+
+### 1. 界面入口位置
+
+- **内联焦点栏（`conversation.input.dock`）**：任务执行期间自动出现在输入框上方，展示当前焦点、可展开步骤清单（`步骤 X/Y`）或黄色待审阅提示；空闲时自动收起。
+- **顶栏快捷按钮（`conversation.session.header.utilities`）**：点击会话右上角的 **`Task Viz`** 按钮即可随时打开总览面板。
+- **右侧四合一总览面板（`sidebar.right.pane.tab`）**：集成**进度**、**文件变更**、**Artifacts**、**终端**四个视图；触发审阅门禁时默认自动切换至 Artifacts（可通过 `autoOpenOnReview: false` 关闭）。
+
+### 2. Agent 工具与自动被动采集
+
+在 **`standard`** 或 **`cordis`** Agent 预设下，插件会自动向模型注册以下 3 个工具（开启 `enablePromptHook: true` 时附带简洁汇报指引）：
+
+#### `update_focus` — 更新当前执行焦点（3–8 词）
+```json
+{
+  "focus": "重构终端命令卡片流与 Diff 引擎"
+}
+```
+
+#### `update_steps` — 发布完整有序步骤清单（默认上限 12 步）
+```json
+{
+  "steps": [
+    { "title": "分析 ops_bash 返回结构", "status": "done" },
+    { "title": "重构 TerminalsTab 命令卡片流", "status": "in_progress" },
+    { "title": "运行 typecheck、build 与测试", "status": "pending" }
+  ]
+}
+```
+支持状态：`pending`、`in_progress`、`done`、`skipped`、`failed`。
+
+#### `write_artifact` — 输出结构化交付物与人工审阅门禁
+```json
+{
+  "name": "implementation_plan.md",
+  "kind": "plan",
+  "summary": "终端命令卡片流重构与输出采集修复方案。",
+  "content": "# 实施方案\n\n...",
+  "requestFeedback": true
+}
+```
+支持类型：`plan`、`walkthrough`、`report`、`diagram`、`html`（HTML 在无 `allow-same-origin` 的沙箱 `<iframe>` 中渲染）。当 `requestFeedback: true` 时会暂停执行，等待用户在右侧面板点击**批准继续**或**退回修改**并附带反馈意见。
+
+即使模型不主动调用上述工具，插件也会自动被动采集：
+- 基于工具调用推导的默认焦点。
+- 被动兼容 `todo_write` 步骤清单（一旦调用 `update_steps` 即以 `update_steps` 为准）。
+- Git Diff（支持中文/空格路径与会话中途 `git init`）及非 Git 写前快照对比。
+- 实时子代理任务（`subagent/start` & `subagent/end`）及秒级递增耗时。
+- 终端命令（`ops_bash`、`bash`、`pwsh` 等）结构化卡片，含 `stdout`/`stderr` 分层、退出码与耗时。
+
+### 3. 常用交互与快捷键
+
+- **跨 Tab 搜索**：在右侧面板顶部搜索框输入关键词：
+  - `Enter` / `↓`：跳到下一处命中（自动展开目标文件 Diff / 命令卡片，并自动跨终端切换）。
+  - `Shift+Enter` / `↑`：跳到上一处命中。
+  - `Esc`：清空搜索。
+- **文件变更 Tab**：在**本会话改动**与**全工作区**（Git 仓库）之间切换，支持手动**刷新**。
+- **终端 Tab**：支持**全部 / 运行中 / 失败**筛选、**自动换行**（默认横向滚动）、**全部展开 / 全部折叠**、长命令折叠展开以及一键**复制命令 / 复制输出**。
+
+### 4. 在 `cordis.patch.yml` 中覆盖配置
+
+在对应 profile 的 `cordis.patch.yml` 里为 `task-viz` 添加 `config:` 即可：
+
+```yaml
+- id: task-viz
+  name: 'dsh-plugin-task-viz'
+  config:
+    autoOpenOnReview: true
+    headlessReviewPolicy: 'fail-fast'
+    maxSteps: 12
+    terminalMaxLines: 500
+    enablePromptHook: true
+```
+
 ## 安装方式
 
 ### 方式一：通过 GitHub Releases 预编译包安装（推荐）
