@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.3 - 2026-12-21
+
+### Fixed
+- Normalize common status aliases (e.g., `completed`, `in-progress`, `running`, `cancelled`, `canceled`, `error`, `DONE`, `todo`) and accept `content`/`text`/`subject`/`label`/`description` title fallbacks in `update_steps` so checklists do not freeze after Step 1 when models emit non-canonical values.
+- Scope `stepsAuthority` locks to the current turn and clear stale leftover steps when a new turn begins (`turn/end` or `turnId` change, including after hydrating an idle snapshot), while keeping completed steps visible while idle and protecting fresh `update_steps` calls issued before other tools in the new turn.
+- Expand passive todo capture in `subagent-terminal.ts` to recognize `TodoWrite`, `write_todos`, `update_todo`, `update_todos`, `set_todos`, and `ops_todo_write`, support `subject`/`label`/`description` fields and normalized statuses, ignore failed (`isError: true`) calls, and classify todo tools as `正在更新任务步骤` in `deriveFallbackFocus`.
+- Add concise step-advancement and completion reminders to the `update_steps` tool description and late prompt section (`order: 8900`) without re-introducing PTC/discovery pollution.
+
 ## 0.1.2 - 2026-12-21
 
 ### Fixed

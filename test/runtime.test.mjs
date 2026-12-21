@@ -1000,3 +1000,329 @@ test('TaskVizStore LRU eviction flushes idle sessions, protects active ones, and
   await store.dispose()
   cleanDir(baseDir)
 })
+
+test('update_steps normalizes status aliases and title fallbacks while rejecting invalid values', async () => {
+  const baseDir = mkdtempSync(join(tmpdir(), 'tv-step-alias-'))
+  const host = createMockHost()
+  createTaskVizApply({ defineTool })(host.ctx, { baseDir })
+
+  const updateSteps = host.tools.get('update_steps')
+  const { store } = host.getProvided()
+  const sessionId = 's-alias'
+
+  // Step 1 succeeds with canonical values
+  await updateSteps.execute(
+    {
+      steps: [
+        { title: 'Read config', status: 'in_progress' },
+        { title: 'Update code', status: 'pending' },
+        { title: 'Run tests', status: 'pending' },
+      ],
+    },
+    { sessionId, turnId: 't1' },
+  )
+
+  // Step 2 uses common aliases and content/subject fallbacks
+  await updateSteps.execute(
+    {
+      steps: [
+        { title: 'Read config', status: 'completed' },
+        { content: 'Update code', status: 'in-progress' },
+        { subject: 'Run tests', status: 'todo' },
+        { label: 'Extra running', status: 'running' },
+        { title: 'Optional skip', status: 'cancelled' },
+        { title: 'Known error', status: 'error' },
+        { title: 'Upper done', status: 'DONE' },
+      ],
+    },
+    { sessionId, turnId: 't1' },
+  )
+
+  const snap = store.getSnapshot(sessionId)
+  assert.deepEqual(
+    snap.steps.map((s) => ({ title: s.title, status: s.status })),
+    [
+      { title: 'Read config', status: 'done' },
+      { title: 'Update code', status: 'in_progress' },
+      { title: 'Run tests', status: 'pending' },
+      { title: 'Extra running', status: 'in_progress' },
+      { title: 'Optional skip', status: 'skipped' },
+      { title: 'Known error', status: 'failed' },
+      { title: 'Upper done', status: 'done' },
+    ],
+  )
+
+  await assert.rejects(
+    updateSteps.execute(
+      { steps: [{ title: 'Bad status', status: 'banana' }] },
+      { sessionId, turnId: 't1' },
+    ),
+    /Invalid step status "banana" at index 0/,
+  )
+  await assert.rejects(
+    updateSteps.execute(
+      { steps: [{ title: '   ', status: 'done' }] },
+      { sessionId, turnId: 't1' },
+    ),
+    /requires a non-empty title/,
+  )
+
+  await host.disposeAll()
+  cleanDir(baseDir)
+})
+
+test('stepsAuthority unlocks across turns after turn/end while staying locked within same turn', async () => {
+  const baseDir = mkdtempSync(join(tmpdir(), 'tv-step-auth-turn-'))
+  const host = createMockHost()
+  createTaskVizApply({ defineTool })(host.ctx, { baseDir })
+
+  const updateSteps = host.tools.get('update_steps')
+  const { store } = host.getProvided()
+  const sessionId = 's-auth-turn'
+
+  await updateSteps.execute(
+    {
+      steps: [
+        { title: 'Turn 1 Step A', status: 'in_progress' },
+        { title: 'Turn 1 Step B', status: 'pending' },
+      ],
+    },
+    { sessionId, turnId: 't1' },
+  )
+
+  // Same turn: todo_write is still ignored while update_steps owns authority
+  await host.emitPostExecute(
+    {
+      name: 'todo_write',
+      arguments: { todos: [{ content: 'Blocked same-turn todo', status: 'in_progress' }] },
+      sessionId,
+      turnId: 't1',
+    },
+    { value: 'ok' },
+  )
+  assert.equal(store.getSnapshot(sessionId).steps[0].title, 'Turn 1 Step A')
+  assert.equal(store.getSnapshot(sessionId).stepsAuthority, 'update_steps')
+
+  // Turn ends -> next turn unlocks stepsAuthority for todo_write
+  host.emitEvent('session/event', { id: sessionId }, { type: 'turn/end', data: { reason: 'completed' } })
+  await host.emitPreExecute({ name: 'todo_write', arguments: {}, sessionId, turnId: 't2' })
+  await host.emitPostExecute(
+    {
+      name: 'todo_write',
+      arguments: { todos: [{ content: 'Turn 2 Todo Step', status: 'in_progress' }] },
+      sessionId,
+      turnId: 't2',
+    },
+    { value: 'ok' },
+  )
+
+  const snap = store.getSnapshot(sessionId)
+  assert.equal(snap.stepsAuthority, 'tool-todo')
+  assert.deepEqual(snap.steps, [{ title: 'Turn 2 Todo Step', status: 'in_progress' }])
+
+  await host.disposeAll()
+  cleanDir(baseDir)
+})
+
+test('stale steps remain visible while idle, clear on next turn, survive parallel start, and clear after idle hydrate', async () => {
+  const baseDir = mkdtempSync(join(tmpdir(), 'tv-step-stale-'))
+  const host = createMockHost()
+  createTaskVizApply({ defineTool })(host.ctx, { baseDir })
+
+  const updateSteps = host.tools.get('update_steps')
+  const { store } = host.getProvided()
+  const sessionId = 's-stale'
+
+  // 1. Turn 1 leaves 1/3 unfinished steps -> visible while idle -> cleared on Turn 2 read_file
+  await updateSteps.execute(
+    {
+      steps: [
+        { title: 'Step 1', status: 'done' },
+        { title: 'Step 2', status: 'in_progress' },
+        { title: 'Step 3', status: 'pending' },
+      ],
+    },
+    { sessionId, turnId: 't1' },
+  )
+  host.emitEvent('session/event', { id: sessionId }, { type: 'turn/end', data: { reason: 'completed' } })
+  assert.equal(store.getSnapshot(sessionId).steps.length, 3)
+
+  await host.emitPreExecute({ name: 'read_file', arguments: { path: 'a.ts' }, sessionId, turnId: 't2' })
+  let snap = store.getSnapshot(sessionId)
+  assert.deepEqual(snap.steps, [])
+  assert.equal(snap.stepsAuthority, 'none')
+
+  // 2. Turn 2 calls update_steps BEFORE read_file -> fresh steps must NOT be wiped
+  await updateSteps.execute(
+    { steps: [{ title: 'Fresh T2', status: 'in_progress' }] },
+    { sessionId, turnId: 't2' },
+  )
+  host.emitEvent('session/event', { id: sessionId }, { type: 'turn/end', data: { reason: 'completed' } })
+  await updateSteps.execute(
+    { steps: [{ title: 'Fresh T3', status: 'in_progress' }] },
+    { sessionId, turnId: 't3' },
+  )
+  await host.emitPreExecute({ name: 'read_file', arguments: { path: 'b.ts' }, sessionId, turnId: 't3' })
+  snap = store.getSnapshot(sessionId)
+  assert.deepEqual(snap.steps, [{ title: 'Fresh T3', status: 'in_progress' }])
+
+  // 3. Hydrated idle snapshot with leftover steps stays visible until next turn starts
+  const hydratedSession = 's-stale-hydrate'
+  mkdirSync(join(baseDir, 'task-viz'), { recursive: true })
+  writeFileSync(
+    join(baseDir, 'task-viz', `${hydratedSession}.json`),
+    JSON.stringify({
+      version: 1,
+      sessionId: hydratedSession,
+      workspaceRoot: process.cwd(),
+      isGitRepo: false,
+      seq: 5,
+      updatedAt: 1000,
+      focus: { text: 'Old focus', source: 'idle', activeToolCount: 0, updatedAt: 1000 },
+      stepsAuthority: 'update_steps',
+      steps: [{ title: 'Old leftover step', status: 'in_progress' }],
+      subagents: [],
+      files: { mode: 'session', touchedPaths: [], entries: [], updatedAt: 1000 },
+      artifacts: [],
+      pendingReview: null,
+      terminals: [],
+    }),
+    'utf8',
+  )
+  const hydrated = await store.hydrate(hydratedSession)
+  assert.equal(hydrated.steps.length, 1)
+  await host.emitPreExecute({ name: 'read_file', arguments: { path: 'c.ts' }, sessionId: hydratedSession, turnId: 't9' })
+  const afterNextTurn = store.getSnapshot(hydratedSession)
+  assert.deepEqual(afterNextTurn.steps, [])
+  assert.equal(afterNextTurn.stepsAuthority, 'none')
+
+  await host.disposeAll()
+  cleanDir(baseDir)
+})
+
+test('turnId change without turn/end clears stale steps and unlocks stepsAuthority', async () => {
+  const baseDir = mkdtempSync(join(tmpdir(), 'tv-step-turnid-'))
+  const host = createMockHost()
+  createTaskVizApply({ defineTool })(host.ctx, { baseDir })
+
+  const updateSteps = host.tools.get('update_steps')
+  const { store } = host.getProvided()
+  const sessionId = 's-turnid'
+
+  await updateSteps.execute(
+    {
+      steps: [
+        { title: 'Old T1 Step', status: 'in_progress' },
+        { title: 'Old T1 Step 2', status: 'pending' },
+      ],
+    },
+    { sessionId, turnId: 't1' },
+  )
+
+  // No turn/end emitted; turnId switches directly from t1 -> t2
+  await host.emitPreExecute({ name: 'read_file', arguments: { path: 'x.ts' }, sessionId, turnId: 't2' })
+  assert.deepEqual(store.getSnapshot(sessionId).steps, [])
+  assert.equal(store.getSnapshot(sessionId).stepsAuthority, 'none')
+
+  // Direct todo_write on t2 after t1 update_steps without turn/end also succeeds
+  await updateSteps.execute(
+    { steps: [{ title: 'T2 update_steps', status: 'in_progress' }] },
+    { sessionId, turnId: 't2' },
+  )
+  await host.emitPostExecute(
+    {
+      name: 'todo_write',
+      arguments: { todos: [{ content: 'T3 todo after missed turn/end', status: 'in_progress' }] },
+      sessionId,
+      turnId: 't3',
+    },
+    { value: 'ok' },
+  )
+  assert.equal(store.getSnapshot(sessionId).stepsAuthority, 'tool-todo')
+  assert.deepEqual(store.getSnapshot(sessionId).steps, [
+    { title: 'T3 todo after missed turn/end', status: 'in_progress' },
+  ])
+
+  await host.disposeAll()
+  cleanDir(baseDir)
+})
+
+test('passive todo capture supports tool/field/status variants, ignores isError, and classifies focus', async () => {
+  const baseDir = mkdtempSync(join(tmpdir(), 'tv-todo-variants-'))
+  const host = createMockHost()
+  createTaskVizApply({ defineTool })(host.ctx, { baseDir })
+  const { store } = host.getProvided()
+  const sessionId = 's-todo-var'
+
+  await host.emitPostExecute(
+    {
+      name: 'TodoWrite',
+      arguments: {
+        todos: [
+          { subject: 'Inspect code', status: 'in-progress' },
+          { label: 'Skip obsolete', status: 'canceled' },
+        ],
+      },
+      sessionId,
+      turnId: 't1',
+    },
+    { value: 'ok' },
+  )
+  assert.deepEqual(store.getSnapshot(sessionId).steps, [
+    { title: 'Inspect code', status: 'in_progress' },
+    { title: 'Skip obsolete', status: 'skipped' },
+  ])
+
+  await host.emitPostExecute(
+    {
+      name: 'write_todos',
+      arguments: {
+        items: [{ description: 'Verify fix', status: 'completed' }],
+      },
+      sessionId,
+      turnId: 't1',
+    },
+    { value: 'ok' },
+  )
+  assert.deepEqual(store.getSnapshot(sessionId).steps, [{ title: 'Verify fix', status: 'done' }])
+
+  // Failed todo call must not overwrite good steps
+  await host.emitPostExecute(
+    {
+      name: 'ops_todo_write',
+      arguments: {
+        todos: [{ content: 'Should be ignored', status: 'failed' }],
+      },
+      sessionId,
+      turnId: 't1',
+    },
+    { isError: true, content: [{ type: 'text', text: 'tool error' }] },
+  )
+  assert.deepEqual(store.getSnapshot(sessionId).steps, [{ title: 'Verify fix', status: 'done' }])
+
+  assert.equal(deriveFallbackFocus('todo_write'), '正在更新任务步骤')
+  assert.equal(deriveFallbackFocus('TodoWrite'), '正在更新任务步骤')
+  assert.equal(deriveFallbackFocus('write_todos'), '正在更新任务步骤')
+
+  await host.disposeAll()
+  cleanDir(baseDir)
+})
+
+test('prompt and update_steps description guide step advancement without PTC pollution', async () => {
+  const baseDir = mkdtempSync(join(tmpdir(), 'tv-step-prompt-'))
+  const host = createMockHost()
+  createTaskVizApply({ defineTool })(host.ctx, { baseDir })
+
+  const desc = host.tools.get('update_steps').description
+  assert.match(desc, /advancing/i)
+  assert.match(desc, /done/i)
+
+  const promptText = host.promptSections[0].text({ sessionId: 's-p' })
+  assert.match(promptText, /update it again as each step completes/i)
+  assert.match(promptText, /before your final reply/i)
+  assert.doesNotMatch(promptText, /ops_discover_tool/)
+  assert.doesNotMatch(promptText, /run_code/)
+
+  await host.disposeAll()
+  cleanDir(baseDir)
+})

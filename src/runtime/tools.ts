@@ -4,7 +4,6 @@ import type {
   DshHostContext,
   DshToolExec,
   ResolvedTaskVizConfig,
-  StepStatus,
   TaskStep,
   UpdateFocusInput,
   UpdateStepsInput,
@@ -14,15 +13,8 @@ import type {
 import { resolveSessionId } from './collectors/subagent-terminal.js'
 import { resolveSessionCwd } from './session-cwd.js'
 import type { CliReviewPrompt, ReviewGateController } from './gate.js'
+import { extractStepTitle, normalizeStepStatus } from './step-utils.js'
 import type { TaskVizStore } from './store.js'
-
-const VALID_STEP_STATUSES = new Set<StepStatus>([
-  'pending',
-  'in_progress',
-  'done',
-  'skipped',
-  'failed',
-])
 
 const VALID_ARTIFACT_KINDS = new Set<ArtifactKind>([
   'plan',
@@ -125,7 +117,7 @@ export function registerTaskVizTools(deps: {
         host: 'independent',
         isConcurrencySafe: () => true,
         description:
-          'Publish the full ordered live checklist (max 12 steps) for multi-step tasks (>= 3 steps).',
+          'Publish or update the full ordered live checklist (max 12 steps) for multi-step tasks (>= 3 steps). Call again when advancing to each next step (mark finished items "done" and the current item "in_progress"), and mark all completed items "done" before your final reply.',
         parameters: {
           steps: {
             type: 'array',
@@ -167,20 +159,22 @@ export function registerTaskVizTools(deps: {
             if (!s || typeof s !== 'object') {
               throw new Error(`Invalid step at index ${index}`)
             }
-            const title = typeof s.title === 'string' ? s.title.trim() : ''
+            const rawStep = s as unknown as Record<string, unknown>
+            const title = extractStepTitle(rawStep)
             if (!title) {
               throw new Error(`Step at index ${index} requires a non-empty title`)
             }
-            if (!VALID_STEP_STATUSES.has(s.status)) {
-              throw new Error(`Invalid step status "${String(s.status)}" at index ${index}`)
+            const status = normalizeStepStatus(rawStep['status'])
+            if (!status) {
+              throw new Error(`Invalid step status "${String(rawStep['status'])}" at index ${index}`)
             }
-            return { title, status: s.status }
+            return { title, status }
           })
 
           const sessionId = resolveSessionId(exec)
           const workspaceRoot = await resolveSessionCwd(ctx, sessionId, exec)
           await store.hydrate(sessionId, workspaceRoot)
-          store.setSteps(sessionId, normalized, 'update_steps', workspaceRoot)
+          store.setSteps(sessionId, normalized, 'update_steps', workspaceRoot, exec?.turnId)
           return { ok: true, count: normalized.length }
         },
       }),

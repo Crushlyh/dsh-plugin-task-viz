@@ -77,6 +77,8 @@ interface SessionRecord {
   persistTimer?: ReturnType<typeof setTimeout>
   hydrated: boolean
   lastAccessedAt: number
+  stepsTurnEnded: boolean
+  stepsTurnId?: string
 }
 
 export type DeltaListener = (event: VizDeltaEvent) => void
@@ -181,6 +183,7 @@ export class TaskVizStore {
         baselines: new Map(),
         hydrated: false,
         lastAccessedAt: now,
+        stepsTurnEnded: false,
       }
       this.sessions.set(safeId, rec)
       this.evictIdleSessionsIfNeeded(safeId)
@@ -258,6 +261,10 @@ export class TaskVizStore {
             workspaceRoot: resolvedRoot,
             autoOpenOnReview: this.config.autoOpenOnReview,
           }
+          rec.stepsTurnEnded =
+            rec.snapshot.focus.source === 'idle' &&
+            (rec.snapshot.steps.length > 0 || rec.snapshot.stepsAuthority !== 'none')
+          rec.stepsTurnId = rec.snapshot.focus.turnId
           rec.terminals.clear()
           for (const t of rec.snapshot.terminals ?? []) {
             const lineBytes = t.lines.map((l) => Buffer.byteLength(l, 'utf8'))
@@ -415,8 +422,29 @@ export class TaskVizStore {
     rec.snapshot.isGitRepo = isGitRepo
   }
 
+  private resetStaleStepsForNewTurn(rec: SessionRecord, incomingTurnId?: string): void {
+    const turnChanged = Boolean(
+      incomingTurnId && rec.stepsTurnId && rec.stepsTurnId !== incomingTurnId,
+    )
+    if (!rec.stepsTurnEnded && !turnChanged) return
+    rec.stepsTurnEnded = false
+    rec.stepsTurnId = incomingTurnId
+    if (rec.snapshot.steps.length > 0 || rec.snapshot.stepsAuthority !== 'none') {
+      rec.snapshot.steps = []
+      rec.snapshot.stepsAuthority = 'none'
+      this.emit(rec, {
+        type: 'steps.updated',
+        payload: {
+          steps: [],
+          authority: 'none',
+        },
+      })
+    }
+  }
+
   setFocusExplicit(sessionId: string, focusText: string, turnId?: string, workspaceRoot?: string): FocusState {
     const rec = this.ensureRecord(sessionId, workspaceRoot)
+    this.resetStaleStepsForNewTurn(rec, turnId)
     const next: FocusState = {
       text: focusText.trim(),
       source: 'explicit',
@@ -431,6 +459,7 @@ export class TaskVizStore {
 
   setFocusDerivedIfAllowed(sessionId: string, fallbackText: string, turnId?: string, workspaceRoot?: string): void {
     const rec = this.ensureRecord(sessionId, workspaceRoot)
+    this.resetStaleStepsForNewTurn(rec, turnId)
     const curr = rec.snapshot.focus
     // Explicit focus holds within the same turn (or when turnId is unspecified until idle).
     if (curr.source === 'explicit' && (!turnId || !curr.turnId || curr.turnId === turnId)) {
@@ -467,6 +496,7 @@ export class TaskVizStore {
     workspaceRoot?: string,
   ): FocusState {
     const rec = this.ensureRecord(sessionId, workspaceRoot)
+    this.resetStaleStepsForNewTurn(rec, turnId)
     const curr = rec.snapshot.focus
     const nextCount = Math.max(0, curr.activeToolCount + 1)
     const keepExplicit =
@@ -491,6 +521,8 @@ export class TaskVizStore {
 
   markTurnIdle(sessionId: string): FocusState {
     const rec = this.ensureRecord(sessionId)
+    rec.stepsTurnEnded = true
+    rec.stepsTurnId = undefined
     const next: FocusState = {
       ...rec.snapshot.focus,
       source: 'idle',
@@ -508,11 +540,22 @@ export class TaskVizStore {
     steps: TaskStep[],
     source: Exclude<StepsAuthority, 'none'>,
     workspaceRoot?: string,
+    turnId?: string,
   ): boolean {
     const rec = this.ensureRecord(sessionId, workspaceRoot)
+    const isNewTurn =
+      rec.stepsTurnEnded ||
+      Boolean(turnId && rec.stepsTurnId && rec.stepsTurnId !== turnId)
+    if (isNewTurn) {
+      rec.snapshot.stepsAuthority = 'none'
+      rec.stepsTurnEnded = false
+      rec.stepsTurnId = turnId
+    }
     if (source === 'tool-todo' && rec.snapshot.stepsAuthority === 'update_steps') {
       return false
     }
+    rec.stepsTurnEnded = false
+    if (turnId) rec.stepsTurnId = turnId
     rec.snapshot.stepsAuthority = source
     rec.snapshot.steps = steps.slice(0, this.config.maxSteps).map((s) => ({ ...s }))
     this.emit(rec, {

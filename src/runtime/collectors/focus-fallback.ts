@@ -33,6 +33,9 @@ export function deriveFallbackFocus(toolName: string, args?: Record<string, unkn
   if (lower.includes('read') || lower === 'view_file' || lower === 'cat') {
     return file ? `正在读取 ${file}` : '正在读取项目文件'
   }
+  if (lower.includes('todo')) {
+    return '正在更新任务步骤'
+  }
   if (
     lower.includes('edit') ||
     lower.includes('write') ||

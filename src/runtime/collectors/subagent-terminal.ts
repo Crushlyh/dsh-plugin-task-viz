@@ -3,12 +3,12 @@ import type {
   DshHostContext,
   DshToolExec,
   DshToolResult,
-  StepStatus,
   SubagentStatus,
   TaskStep,
   TerminalCommandEntry,
   TerminalCommandStatus,
 } from '../../shared/types.js'
+import { extractStepTitle, normalizeStepStatus } from '../step-utils.js'
 import { trimCommandStream, type TaskVizStore } from '../store.js'
 import { resolveSessionCwd } from '../session-cwd.js'
 import type { HybridDiffEngine } from './diff-engine.js'
@@ -43,6 +43,16 @@ const SHELL_TOOLS = new Set([
 ])
 
 const SUBAGENT_TOOLS = new Set(['subagent', 'subagent_fork'])
+
+const TODO_TOOLS = new Set([
+  'todo_write',
+  'todowrite',
+  'write_todos',
+  'update_todo',
+  'update_todos',
+  'set_todos',
+  'ops_todo_write',
+])
 
 const VIZ_SELF_TOOLS = new Set(['update_focus', 'update_steps', 'write_artifact'])
 
@@ -241,15 +251,6 @@ function extractTerminalOutcome(result?: DshToolResult): ExtractedTerminalOutcom
   }
 }
 
-function mapTodoStatus(raw: unknown): StepStatus {
-  const s = typeof raw === 'string' ? raw.toLowerCase() : ''
-  if (s === 'in_progress' || s === 'running' || s === 'active') return 'in_progress'
-  if (s === 'done' || s === 'completed') return 'done'
-  if (s === 'skipped' || s === 'cancelled') return 'skipped'
-  if (s === 'failed' || s === 'error') return 'failed'
-  return 'pending'
-}
-
 function parseTodoWriteArgs(args?: Record<string, unknown>): TaskStep[] | null {
   const list = args?.['todos'] ?? args?.['items'] ?? args?.['steps']
   if (!Array.isArray(list)) return null
@@ -258,11 +259,11 @@ function parseTodoWriteArgs(args?: Record<string, unknown>): TaskStep[] | null {
   for (const item of list) {
     if (!item || typeof item !== 'object') continue
     const rec = item as Record<string, unknown>
-    const title = rec['content'] ?? rec['title'] ?? rec['text']
-    if (typeof title !== 'string' || !title.trim()) continue
+    const title = extractStepTitle(rec, ['content', 'title', 'text', 'subject', 'label', 'description'])
+    if (!title) continue
     out.push({
-      title: title.trim(),
-      status: mapTodoStatus(rec['status']),
+      title,
+      status: normalizeStepStatus(rec['status']) ?? 'pending',
     })
   }
   return out
@@ -471,10 +472,10 @@ export function installLifecycleCollectors(
           const workspaceRoot = await resolveSessionCwd(ctx, sessionId, exec)
           store.adjustActiveToolCount(sessionId, -1)
 
-          if (toolName === 'todo_write') {
+          if (!result?.isError && TODO_TOOLS.has(toolName.toLowerCase())) {
             const mapped = parseTodoWriteArgs(exec.arguments)
             if (mapped) {
-              store.setSteps(sessionId, mapped, 'tool-todo', workspaceRoot)
+              store.setSteps(sessionId, mapped, 'tool-todo', workspaceRoot, exec.turnId)
             }
           }
 
