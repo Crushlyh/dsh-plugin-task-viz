@@ -1,5 +1,11 @@
-import { useEffect, useRef, useState } from 'react'
-import type { SessionVizSnapshot, StepStatus, SubagentStatus } from '../../shared/types.js'
+import { memo, useEffect, useRef, useState } from 'react'
+import type {
+  FocusState,
+  StepStatus,
+  SubagentNode,
+  SubagentStatus,
+  TaskStep,
+} from '../../shared/types.js'
 import { filterSteps, filterSubagents } from '../search.js'
 import { badgeStyle, theme } from '../theme.js'
 import { HighlightText } from './HighlightText.js'
@@ -27,35 +33,35 @@ function formatDuration(startedAt: number, endedAt?: number, now = Date.now()): 
   return `${Math.floor(sec / 60)}m ${sec % 60}s`
 }
 
-export function ProgressTab({
-  snapshot,
+function LiveSubagentDuration({ startedAt }: { startedAt: number }) {
+  const [now, setNow] = useState(() => Date.now())
+  useEffect(() => {
+    setNow(Date.now())
+    const timer = setInterval(() => setNow(Date.now()), 1000)
+    return () => clearInterval(timer)
+  }, [startedAt])
+  return <>{formatDuration(startedAt, undefined, now)}</>
+}
+
+export const ProgressTab = memo(function ProgressTab({
+  focus,
+  steps,
+  subagents,
   searchQuery = '',
   activeMatchIndex = 0,
 }: {
-  snapshot: SessionVizSnapshot
+  focus: FocusState
+  steps: TaskStep[]
+  subagents: SubagentNode[]
   searchQuery?: string
   activeMatchIndex?: number
 }) {
-  const { focus, steps, subagents } = snapshot
   const visibleSteps = filterSteps(steps, searchQuery)
   const visibleSubagents = filterSubagents(subagents, searchQuery)
   const doneCount = steps.filter((s) => s.status === 'done').length
   const isIdle = focus.source === 'idle' && focus.activeToolCount === 0
   const allStepsDone =
     steps.length > 0 && steps.every((s) => s.status === 'done' || s.status === 'skipped')
-
-  const hasRunningSubagent = subagents.some(
-    (s) => s.endedAt === undefined && (s.status === 'running' || s.status === 'waiting'),
-  )
-  const [now, setNow] = useState(() => Date.now())
-  useEffect(() => {
-    if (!hasRunningSubagent) return
-    setNow(Date.now())
-    const timer = setInterval(() => {
-      setNow(Date.now())
-    }, 1000)
-    return () => clearInterval(timer)
-  }, [hasRunningSubagent])
 
   const totalMatches = visibleSteps.length + visibleSubagents.length
   const clampedIdx =
@@ -259,7 +265,12 @@ export function ProgressTab({
                       )}
                     </span>
                     <span style={badgeStyle(SUBAGENT_COLOR[sub.status])}>
-                      {sub.status} · {formatDuration(sub.startedAt, sub.endedAt, now)}
+                      {sub.status} ·{' '}
+                      {sub.endedAt === undefined && (sub.status === 'running' || sub.status === 'waiting') ? (
+                        <LiveSubagentDuration startedAt={sub.startedAt} />
+                      ) : (
+                        formatDuration(sub.startedAt, sub.endedAt)
+                      )}
                     </span>
                   </div>
                   {sub.focus && (
@@ -288,4 +299,4 @@ export function ProgressTab({
       </section>
     </div>
   )
-}
+})

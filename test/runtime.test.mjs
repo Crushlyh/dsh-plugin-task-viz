@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { Readable } from 'node:stream'
-import { createTaskVizApply } from '../lib/runtime.js'
+import { createTaskVizApply, deriveFallbackFocus, normalizeConfig, TaskVizStore } from '../lib/runtime.js'
 
 function createMockHost({ withWebServer = false, admitAll = true, services = {} } = {}) {
   const tools = new Map()
@@ -823,4 +823,180 @@ test('mid-session git init flips isGitRepo from false to true', async () => {
   await host.disposeAll()
   cleanDir(baseDir)
   cleanDir(workDir)
+})
+
+test('status tools are concurrency-safe, prompt is non-intrusive/late, and observers never break host calls', async () => {
+  const baseDir = mkdtempSync(join(tmpdir(), 'tv-safe-'))
+  const host = createMockHost()
+  createTaskVizApply({ defineTool })(host.ctx, { baseDir })
+
+  // 1. Concurrency-safe declarations prevent serial tool barriers
+  assert.equal(host.tools.get('update_focus').isConcurrencySafe?.({}), true)
+  assert.equal(host.tools.get('update_steps').isConcurrencySafe?.({}), true)
+  assert.equal(Boolean(host.tools.get('write_artifact').isConcurrencySafe?.({})), false)
+
+  // 2. Prompt section sits late (>= 8000) and contains no PTC/discovery pollution
+  assert.equal(host.promptSections.length, 1)
+  const sec = host.promptSections[0]
+  assert.ok(sec.order >= 8000, `expected late prompt order >= 8000, got ${sec.order}`)
+  const text = sec.text({ sessionId: 's-prompt' })
+  assert.doesNotMatch(text, /ops_discover_tool/)
+  assert.doesNotMatch(text, /run_code/)
+  assert.match(text, /optional/i)
+  assert.match(text, /write_artifact/)
+  assert.match(text, /requestFeedback:\s*false/)
+
+  // 3. Fallback focus does not misclassify unrelated "agent" tools as subagents
+  assert.notEqual(deriveFallbackFocus('agent_teams_status'), '正在调度子代理任务')
+  assert.equal(deriveFallbackFocus('subagent'), '正在调度子代理任务')
+  assert.equal(deriveFallbackFocus('subagent_fork'), '正在调度子代理任务')
+
+  // 4. Observer errors (e.g. invalid sessionId) never throw or corrupt host tool calls
+  const preRes = await host.emitPreExecute({ name: 'read_file', sessionId: '../bad', arguments: {} })
+  assert.equal(preRes.kind, 'allow')
+  const postRes = await host.emitPostExecute(
+    { name: 'read_file', sessionId: '../bad', arguments: {} },
+    { value: 'host-ok' },
+  )
+  assert.equal(postRes.value, 'host-ok')
+
+  // 5. recordToolStart coalesces count + focus into 1 delta, and refreshDiff skips identical updates
+  const { store, diffEngine } = host.getProvided()
+  const events = []
+  const off = store.subscribe('s-perf', (e) => events.push(e))
+  await host.emitPreExecute({ name: 'read_file', sessionId: 's-perf', arguments: { path: 'a.ts' } })
+  const focusEvents = events.filter((e) => e.type === 'focus.updated')
+  assert.equal(focusEvents.length, 1)
+  assert.equal(focusEvents[0].payload.activeToolCount, 1)
+
+  const workDir = mkdtempSync(join(tmpdir(), 'tv-perf-work-'))
+  await diffEngine.refreshDiff('s-perf', workDir)
+  const fileEventsAfter1 = events.filter((e) => e.type === 'files.updated').length
+  await diffEngine.refreshDiff('s-perf', workDir)
+  const fileEventsAfter2 = events.filter((e) => e.type === 'files.updated').length
+  assert.equal(fileEventsAfter2, fileEventsAfter1)
+  off()
+
+  await host.disposeAll()
+  cleanDir(baseDir)
+  cleanDir(workDir)
+})
+
+test('write_artifact infers kind and summary when omitted and still rejects invalid kind', async () => {
+  const baseDir = mkdtempSync(join(tmpdir(), 'tv-art-infer-'))
+  const host = createMockHost()
+  createTaskVizApply({ defineTool })(host.ctx, { baseDir })
+  const writeArt = host.tools.get('write_artifact')
+  const { store } = host.getProvided()
+  const sessionId = 's-infer'
+
+  await writeArt.execute(
+    { name: 'implementation_plan.md', content: '# Auth Refactor Plan\n\nStep 1...' },
+    { sessionId },
+  )
+  await writeArt.execute(
+    { name: 'dashboard.html', content: '<html><head><title>Metrics Preview</title></head><body>Hi</body></html>' },
+    { sessionId },
+  )
+  await writeArt.execute(
+    { name: 'audit_notes.md', content: 'Plain audit findings for review.' },
+    { sessionId },
+  )
+
+  const snap = store.getSnapshot(sessionId)
+  const plan = snap.artifacts.find((a) => a.name === 'implementation_plan.md')
+  const html = snap.artifacts.find((a) => a.name === 'dashboard.html')
+  const report = snap.artifacts.find((a) => a.name === 'audit_notes.md')
+  assert.equal(plan.kind, 'plan')
+  assert.equal(plan.summary, 'Auth Refactor Plan')
+  assert.equal(html.kind, 'html')
+  assert.equal(html.summary, 'Metrics Preview')
+  assert.equal(report.kind, 'report')
+  assert.equal(report.summary, 'Plain audit findings for review.')
+
+  await assert.rejects(
+    writeArt.execute(
+      { name: 'bad.md', kind: 'invalid', content: 'oops' },
+      { sessionId },
+    ),
+    /Invalid artifact kind/,
+  )
+
+  await host.disposeAll()
+  cleanDir(baseDir)
+})
+
+test('capturePreWriteBaseline skips Git repos and refreshDiff coalesces concurrent calls', async () => {
+  const baseDir = mkdtempSync(join(tmpdir(), 'tv-git-skip-base-'))
+  const gitDir = mkdtempSync(join(tmpdir(), 'tv-git-skip-repo-'))
+  execFileSync('git', ['init'], { cwd: gitDir })
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: gitDir })
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: gitDir })
+  writeFileSync(join(gitDir, 'tracked.txt'), 'v1\n', 'utf8')
+  execFileSync('git', ['add', '.'], { cwd: gitDir })
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: gitDir })
+
+  const host = createMockHost()
+  createTaskVizApply({ defineTool })(host.ctx, { baseDir })
+  const { store, diffEngine } = host.getProvided()
+  const sessionId = 's-git-skip'
+
+  await diffEngine.capturePreWriteBaseline(sessionId, gitDir, 'tracked.txt')
+  assert.equal(store.getBaseline(sessionId, 'tracked.txt'), undefined)
+
+  writeFileSync(join(gitDir, 'tracked.txt'), 'v1\nv2\n', 'utf8')
+  diffEngine.markFileTouched(sessionId, gitDir, 'tracked.txt')
+
+  const [r1, r2, r3] = await Promise.all([
+    diffEngine.refreshDiff(sessionId, gitDir),
+    diffEngine.refreshDiff(sessionId, gitDir),
+    diffEngine.refreshDiff(sessionId, gitDir),
+  ])
+  assert.equal(r1.length, 1)
+  assert.equal(r2.length, 1)
+  assert.equal(r3.length, 1)
+  assert.equal(r1[0].path, 'tracked.txt')
+
+  await host.disposeAll()
+  cleanDir(baseDir)
+  cleanDir(gitDir)
+})
+
+test('TaskVizStore LRU eviction flushes idle sessions, protects active ones, and re-hydrates seamlessly', async () => {
+  const baseDir = mkdtempSync(join(tmpdir(), 'tv-lru-'))
+  const store = new TaskVizStore(normalizeConfig({ baseDir, snapshotDebounceMs: 1000 }), {
+    maxResidentSessions: 2,
+  })
+
+  // s1 is protected by an active listener
+  const off1 = store.subscribe('s1', () => {})
+  store.setFocusExplicit('s1', 'Protected session')
+
+  // s2 is idle and oldest evictable session
+  store.setFocusExplicit('s2', 'Idle session to evict')
+  await new Promise((r) => setTimeout(r, 15))
+
+  // Adding s3 exceeds maxResidentSessions=2 -> should evict s2 (not s1)
+  store.setFocusExplicit('s3', 'Newest session')
+  await store.flushSession('s2')
+
+  // Re-hydrating s2 should restore its flushed state from disk
+  const rehydrated2 = await store.hydrate('s2')
+  assert.equal(rehydrated2.focus.text, 'Idle session to evict')
+
+  // Clean up listener & s4 with pendingReview should also be protected
+  off1()
+  store.setPendingReview('s1', {
+    reviewId: 'r-1',
+    artifactId: 'a-1',
+    artifactName: 'plan.md',
+    kind: 'plan',
+    summary: 'Waiting',
+    createdAt: Date.now(),
+  })
+  store.setFocusExplicit('s4', 'Another session')
+  assert.equal(store.getSnapshot('s1').pendingReview?.reviewId, 'r-1')
+
+  await store.dispose()
+  cleanDir(baseDir)
 })

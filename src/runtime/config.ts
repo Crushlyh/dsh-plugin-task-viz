@@ -6,7 +6,7 @@ export const DEFAULT_CONFIG: ResolvedTaskVizConfig = Object.freeze({
   baseDir: resolve(homedir(), '.dsh'),
   maxSteps: 12,
   diffDebounceMs: 300,
-  snapshotDebounceMs: 250,
+  snapshotDebounceMs: 600,
   maxPatchBytes: 200 * 1024,
   maxSnapshotBytes: 512 * 1024,
   terminalMaxLines: 500,

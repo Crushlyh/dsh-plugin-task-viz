@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import type { DshClientContext } from '../../shared/types.js'
 import { ArtifactsTab } from '../components/ArtifactsTab.js'
 import { ErrorBoundary } from '../components/ErrorBoundary.js'
@@ -88,6 +88,53 @@ function OverviewPanelBody(props: OverviewPanelProps) {
     }
   }, [snapshot?.pendingReview?.reviewId, snapshot?.autoOpenOnReview])
 
+  const {
+    progressCount,
+    filesCount,
+    artifactsCount,
+    terminalsCount,
+    activeTabMatchCount,
+  } = useMemo(() => {
+    if (!snapshot) {
+      return {
+        progressCount: undefined as number | undefined,
+        filesCount: undefined as number | undefined,
+        artifactsCount: undefined as number | undefined,
+        terminalsCount: undefined as number | undefined,
+        activeTabMatchCount: 0,
+      }
+    }
+    const pCount = normalizedQuery
+      ? filterSteps(snapshot.steps, normalizedQuery).length +
+        filterSubagents(snapshot.subagents, normalizedQuery).length
+      : snapshot.steps.length || undefined
+    const fCount = normalizedQuery
+      ? filterFiles(snapshot.files.entries, normalizedQuery).length
+      : snapshot.files.entries.length || undefined
+    const aCount = normalizedQuery
+      ? filterArtifacts(snapshot.artifacts, normalizedQuery).length
+      : snapshot.artifacts.length || undefined
+    const totalEntries = snapshot.terminals.reduce(
+      (sum, t) => sum + (t.entries?.length ?? 0),
+      0,
+    )
+    const tCount = normalizedQuery
+      ? collectTerminalMatches(snapshot.terminals, normalizedQuery).length
+      : (totalEntries > 0 ? totalEntries : snapshot.terminals.length) || undefined
+    const activeCount = normalizedQuery
+      ? tab === 'files'
+        ? collectFileMatches(snapshot.files.entries, normalizedQuery).length
+        : countTabSearchMatches(snapshot, tab, normalizedQuery)
+      : 0
+    return {
+      progressCount: pCount,
+      filesCount: fCount,
+      artifactsCount: aCount,
+      terminalsCount: tCount,
+      activeTabMatchCount: activeCount,
+    }
+  }, [snapshot, normalizedQuery, tab])
+
   if (!sessionId || !snapshot) {
     return (
       <div
@@ -105,33 +152,6 @@ function OverviewPanelBody(props: OverviewPanelProps) {
       </div>
     )
   }
-
-  const progressCount = normalizedQuery
-    ? filterSteps(snapshot.steps, normalizedQuery).length +
-      filterSubagents(snapshot.subagents, normalizedQuery).length
-    : snapshot.steps.length || undefined
-
-  const filesCount = normalizedQuery
-    ? filterFiles(snapshot.files.entries, normalizedQuery).length
-    : snapshot.files.entries.length || undefined
-
-  const artifactsCount = normalizedQuery
-    ? filterArtifacts(snapshot.artifacts, normalizedQuery).length
-    : snapshot.artifacts.length || undefined
-
-  const totalCommandEntries = snapshot.terminals.reduce(
-    (sum, t) => sum + (t.entries?.length ?? 0),
-    0,
-  )
-  const terminalsCount = normalizedQuery
-    ? collectTerminalMatches(snapshot.terminals, normalizedQuery).length
-    : (totalCommandEntries > 0 ? totalCommandEntries : snapshot.terminals.length) || undefined
-
-  const activeTabMatchCount = normalizedQuery
-    ? tab === 'files'
-      ? collectFileMatches(snapshot.files.entries, normalizedQuery).length
-      : countTabSearchMatches(snapshot, tab, normalizedQuery)
-    : 0
 
   const safeMatchIndex =
     activeTabMatchCount > 0
@@ -351,14 +371,17 @@ function OverviewPanelBody(props: OverviewPanelProps) {
       <div style={{ flex: 1, minHeight: 0, overflow: 'auto', padding: '12px' }}>
         {tab === 'progress' && (
           <ProgressTab
-            snapshot={snapshot}
+            focus={snapshot.focus}
+            steps={snapshot.steps}
+            subagents={snapshot.subagents}
             searchQuery={normalizedQuery}
             activeMatchIndex={safeMatchIndex}
           />
         )}
         {tab === 'files' && (
           <FilesTab
-            snapshot={snapshot}
+            files={snapshot.files}
+            isGitRepo={snapshot.isGitRepo}
             searchQuery={normalizedQuery}
             activeMatchIndex={safeMatchIndex}
             onModeChange={setFilesMode}
@@ -367,7 +390,8 @@ function OverviewPanelBody(props: OverviewPanelProps) {
         )}
         {tab === 'artifacts' && (
           <ArtifactsTab
-            snapshot={snapshot}
+            artifacts={snapshot.artifacts}
+            pendingReview={snapshot.pendingReview}
             searchQuery={normalizedQuery}
             activeMatchIndex={safeMatchIndex}
             readArtifact={readArtifact}
@@ -376,7 +400,7 @@ function OverviewPanelBody(props: OverviewPanelProps) {
         )}
         {tab === 'terminals' && (
           <TerminalsTab
-            snapshot={snapshot}
+            terminals={snapshot.terminals}
             searchQuery={normalizedQuery}
             activeMatchIndex={safeMatchIndex}
           />

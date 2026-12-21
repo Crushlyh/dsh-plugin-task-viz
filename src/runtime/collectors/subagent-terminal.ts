@@ -394,62 +394,65 @@ export function installLifecycleCollectors(
 
   ctx.effect(() => {
     const offPre = ctx.on('tools/pre-execute', async (exec: DshToolExec, next: () => Promise<unknown>) => {
-      const toolName = exec?.name
-      if (toolName && !VIZ_SELF_TOOLS.has(toolName)) {
-        const sessionId = resolveSessionId(exec)
-        const workspaceRoot = await resolveSessionCwd(ctx, sessionId, exec)
-        await store.hydrate(sessionId, workspaceRoot)
-        store.adjustActiveToolCount(sessionId, 1)
-        store.setFocusDerivedIfAllowed(
-          sessionId,
-          deriveFallbackFocus(toolName, exec.arguments),
-          exec.turnId,
-          workspaceRoot,
-        )
+      try {
+        const toolName = exec?.name
+        if (toolName && !VIZ_SELF_TOOLS.has(toolName)) {
+          const sessionId = resolveSessionId(exec)
+          const workspaceRoot = await resolveSessionCwd(ctx, sessionId, exec)
+          await store.hydrate(sessionId, workspaceRoot)
+          store.recordToolStart(
+            sessionId,
+            deriveFallbackFocus(toolName, exec.arguments),
+            exec.turnId,
+            workspaceRoot,
+          )
 
-        if (SUBAGENT_TOOLS.has(toolName)) {
-          const meta = extractSubagentPromptMeta(exec.arguments)
-          const queue = pruneAndGetQueue(sessionId)
-          queue.push({ ...meta, createdAt: Date.now() })
-          pendingSubagents.set(sessionId, queue)
-        }
+          if (SUBAGENT_TOOLS.has(toolName)) {
+            const meta = extractSubagentPromptMeta(exec.arguments)
+            const queue = pruneAndGetQueue(sessionId)
+            queue.push({ ...meta, createdAt: Date.now() })
+            pendingSubagents.set(sessionId, queue)
+          }
 
-        if (MUTATING_FILE_TOOLS.has(toolName)) {
-          const targetPath = extractFilePathArg(exec.arguments)
-          if (targetPath) {
-            await diffEngine.capturePreWriteBaseline(sessionId, workspaceRoot, targetPath)
+          if (MUTATING_FILE_TOOLS.has(toolName)) {
+            const targetPath = extractFilePathArg(exec.arguments)
+            if (targetPath) {
+              await diffEngine.capturePreWriteBaseline(sessionId, workspaceRoot, targetPath)
+            }
+          } else if (SHELL_TOOLS.has(toolName)) {
+            const callId = typeof exec.callId === 'string' && exec.callId.trim() ? exec.callId.trim() : undefined
+            const entryId = callId ?? randomUUID()
+            const terminalId = extractShellTerminalId(exec.arguments)
+            const command = extractShellCommand(exec.arguments) ?? toolName
+            const description = extractShellDescription(exec.arguments)
+            const cwd = extractShellCwd(exec.arguments, workspaceRoot)
+            const startedAt = Date.now()
+            const entry: TerminalCommandEntry = {
+              id: entryId,
+              terminalId,
+              toolName,
+              ...(description ? { description } : {}),
+              command,
+              ...(cwd ? { cwd } : {}),
+              status: 'running',
+              stdout: [],
+              stderr: [],
+              truncatedStdoutLines: 0,
+              truncatedStderrLines: 0,
+              startedAt,
+            }
+            inflightByCallId.set(entryId, { sessionId, terminalId, toolName, entry })
+            if (!callId) {
+              const qKey = `${sessionId}:${toolName}`
+              const q = inflightFallbackQueues.get(qKey) ?? []
+              q.push(entryId)
+              inflightFallbackQueues.set(qKey, q)
+            }
+            store.upsertTerminalCommand(sessionId, { terminalId, title: toolName, entry })
           }
-        } else if (SHELL_TOOLS.has(toolName)) {
-          const callId = typeof exec.callId === 'string' && exec.callId.trim() ? exec.callId.trim() : undefined
-          const entryId = callId ?? randomUUID()
-          const terminalId = extractShellTerminalId(exec.arguments)
-          const command = extractShellCommand(exec.arguments) ?? toolName
-          const description = extractShellDescription(exec.arguments)
-          const cwd = extractShellCwd(exec.arguments, workspaceRoot)
-          const startedAt = Date.now()
-          const entry: TerminalCommandEntry = {
-            id: entryId,
-            terminalId,
-            toolName,
-            ...(description ? { description } : {}),
-            command,
-            ...(cwd ? { cwd } : {}),
-            status: 'running',
-            stdout: [],
-            stderr: [],
-            truncatedStdoutLines: 0,
-            truncatedStderrLines: 0,
-            startedAt,
-          }
-          inflightByCallId.set(entryId, { sessionId, terminalId, toolName, entry })
-          if (!callId) {
-            const qKey = `${sessionId}:${toolName}`
-            const q = inflightFallbackQueues.get(qKey) ?? []
-            q.push(entryId)
-            inflightFallbackQueues.set(qKey, q)
-          }
-          store.upsertTerminalCommand(sessionId, { terminalId, title: toolName, entry })
         }
+      } catch {
+        // Never block or fail host tool execution from visualization observer errors
       }
       return next()
     })
@@ -458,81 +461,85 @@ export function installLifecycleCollectors(
       'tools/post-execute',
       async (exec: DshToolExec, result: DshToolResult, next: () => Promise<unknown>) => {
         const downstream = await next()
-        const toolName = exec?.name
-        if (!toolName || VIZ_SELF_TOOLS.has(toolName)) {
-          return downstream
-        }
-
-        const sessionId = resolveSessionId(exec)
-        const workspaceRoot = await resolveSessionCwd(ctx, sessionId, exec)
-        store.adjustActiveToolCount(sessionId, -1)
-
-        if (toolName === 'todo_write') {
-          const mapped = parseTodoWriteArgs(exec.arguments)
-          if (mapped) {
-            store.setSteps(sessionId, mapped, 'tool-todo', workspaceRoot)
+        try {
+          const toolName = exec?.name
+          if (!toolName || VIZ_SELF_TOOLS.has(toolName)) {
+            return downstream
           }
-        }
 
-        if (MUTATING_FILE_TOOLS.has(toolName)) {
-          const targetPath = extractFilePathArg(exec.arguments)
-          diffEngine.markFileTouched(sessionId, workspaceRoot, targetPath)
-        } else if (SHELL_TOOLS.has(toolName)) {
-          const callId = typeof exec.callId === 'string' && exec.callId.trim() ? exec.callId.trim() : undefined
-          let inflight: InflightShellEntry | undefined
-          if (callId) {
-            inflight = inflightByCallId.get(callId)
-            if (inflight) inflightByCallId.delete(callId)
-          } else {
-            const qKey = `${sessionId}:${toolName}`
-            const q = inflightFallbackQueues.get(qKey)
-            const fallbackId = q?.shift()
-            if (q && q.length === 0) inflightFallbackQueues.delete(qKey)
-            if (fallbackId) {
-              inflight = inflightByCallId.get(fallbackId)
-              if (inflight) inflightByCallId.delete(fallbackId)
+          const sessionId = resolveSessionId(exec)
+          const workspaceRoot = await resolveSessionCwd(ctx, sessionId, exec)
+          store.adjustActiveToolCount(sessionId, -1)
+
+          if (toolName === 'todo_write') {
+            const mapped = parseTodoWriteArgs(exec.arguments)
+            if (mapped) {
+              store.setSteps(sessionId, mapped, 'tool-todo', workspaceRoot)
             }
           }
 
-          const terminalId = inflight?.terminalId ?? extractShellTerminalId(exec.arguments)
-          const command = inflight?.entry.command ?? extractShellCommand(exec.arguments) ?? toolName
-          const description = inflight?.entry.description ?? extractShellDescription(exec.arguments)
-          const outcome = extractTerminalOutcome(result)
-          const cwd = outcome.cwd ?? inflight?.entry.cwd ?? extractShellCwd(exec.arguments, workspaceRoot)
-          const startedAt = inflight?.entry.startedAt ?? Date.now()
-          const endedAt = Date.now()
-          const durationMs = outcome.durationMs ?? Math.max(0, endedAt - startedAt)
-          const stdoutTrimmed = trimCommandStream(outcome.stdout)
-          const stderrTrimmed = trimCommandStream(outcome.stderr)
+          if (MUTATING_FILE_TOOLS.has(toolName)) {
+            const targetPath = extractFilePathArg(exec.arguments)
+            diffEngine.markFileTouched(sessionId, workspaceRoot, targetPath)
+          } else if (SHELL_TOOLS.has(toolName)) {
+            const callId = typeof exec.callId === 'string' && exec.callId.trim() ? exec.callId.trim() : undefined
+            let inflight: InflightShellEntry | undefined
+            if (callId) {
+              inflight = inflightByCallId.get(callId)
+              if (inflight) inflightByCallId.delete(callId)
+            } else {
+              const qKey = `${sessionId}:${toolName}`
+              const q = inflightFallbackQueues.get(qKey)
+              const fallbackId = q?.shift()
+              if (q && q.length === 0) inflightFallbackQueues.delete(qKey)
+              if (fallbackId) {
+                inflight = inflightByCallId.get(fallbackId)
+                if (inflight) inflightByCallId.delete(fallbackId)
+              }
+            }
 
-          const settledEntry: TerminalCommandEntry = {
-            id: inflight?.entry.id ?? callId ?? randomUUID(),
-            terminalId,
-            toolName,
-            ...(description ? { description } : {}),
-            command,
-            ...(cwd ? { cwd } : {}),
-            status: outcome.status,
-            ...(outcome.exitCode !== undefined ? { exitCode: outcome.exitCode } : {}),
-            ...(outcome.signal !== undefined ? { signal: outcome.signal } : {}),
-            ...(outcome.timedOut ? { timedOut: true } : {}),
-            ...(outcome.aborted ? { aborted: true } : {}),
-            stdout: stdoutTrimmed.lines,
-            stderr: stderrTrimmed.lines,
-            truncatedStdoutLines: stdoutTrimmed.truncatedLines,
-            truncatedStderrLines: stderrTrimmed.truncatedLines,
-            startedAt,
-            endedAt,
-            durationMs,
-            ...(outcome.error ? { error: outcome.error } : {}),
+            const terminalId = inflight?.terminalId ?? extractShellTerminalId(exec.arguments)
+            const command = inflight?.entry.command ?? extractShellCommand(exec.arguments) ?? toolName
+            const description = inflight?.entry.description ?? extractShellDescription(exec.arguments)
+            const outcome = extractTerminalOutcome(result)
+            const cwd = outcome.cwd ?? inflight?.entry.cwd ?? extractShellCwd(exec.arguments, workspaceRoot)
+            const startedAt = inflight?.entry.startedAt ?? Date.now()
+            const endedAt = Date.now()
+            const durationMs = outcome.durationMs ?? Math.max(0, endedAt - startedAt)
+            const stdoutTrimmed = trimCommandStream(outcome.stdout)
+            const stderrTrimmed = trimCommandStream(outcome.stderr)
+
+            const settledEntry: TerminalCommandEntry = {
+              id: inflight?.entry.id ?? callId ?? randomUUID(),
+              terminalId,
+              toolName,
+              ...(description ? { description } : {}),
+              command,
+              ...(cwd ? { cwd } : {}),
+              status: outcome.status,
+              ...(outcome.exitCode !== undefined ? { exitCode: outcome.exitCode } : {}),
+              ...(outcome.signal !== undefined ? { signal: outcome.signal } : {}),
+              ...(outcome.timedOut ? { timedOut: true } : {}),
+              ...(outcome.aborted ? { aborted: true } : {}),
+              stdout: stdoutTrimmed.lines,
+              stderr: stderrTrimmed.lines,
+              truncatedStdoutLines: stdoutTrimmed.truncatedLines,
+              truncatedStderrLines: stderrTrimmed.truncatedLines,
+              startedAt,
+              endedAt,
+              durationMs,
+              ...(outcome.error ? { error: outcome.error } : {}),
+            }
+
+            store.upsertTerminalCommand(sessionId, {
+              terminalId,
+              title: toolName,
+              entry: settledEntry,
+            })
+            diffEngine.scheduleRefresh(sessionId, workspaceRoot)
           }
-
-          store.upsertTerminalCommand(sessionId, {
-            terminalId,
-            title: toolName,
-            entry: settledEntry,
-          })
-          diffEngine.scheduleRefresh(sessionId, workspaceRoot)
+        } catch {
+          // Never corrupt or fail host tool results from visualization observer errors
         }
 
         return downstream

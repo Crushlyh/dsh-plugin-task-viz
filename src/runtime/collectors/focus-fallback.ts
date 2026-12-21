@@ -56,7 +56,7 @@ export function deriveFallbackFocus(toolName: string, args?: Record<string, unkn
   if (lower.includes('web') || lower.includes('browser') || lower.includes('fetch')) {
     return '正在查询外部资料'
   }
-  if (lower.includes('subagent') || lower.includes('agent')) {
+  if (lower === 'subagent' || lower.startsWith('subagent_')) {
     return '正在调度子代理任务'
   }
   return `正在执行 ${toolName}`

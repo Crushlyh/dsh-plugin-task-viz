@@ -165,6 +165,8 @@ export class HybridDiffEngine {
   private readonly config: ResolvedTaskVizConfig
   private readonly gitRepoCache = new Map<string, boolean>()
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>()
+  private readonly inflightRefresh = new Map<string, Promise<FileDiffEntry[]>>()
+  private readonly pendingRefresh = new Map<string, string | undefined>()
 
   constructor(store: TaskVizStore, config: ResolvedTaskVizConfig) {
     this.store = store
@@ -207,6 +209,7 @@ export class HybridDiffEngine {
     const rel = this.normalizeRelPath(workspaceRoot, rawPath)
     if (!rel) return
     if (this.store.getBaseline(sessionId, rel) !== undefined) return
+    if (await this.detectGitRepo(workspaceRoot)) return
 
     const abs = resolve(workspaceRoot, rel)
     try {
@@ -269,6 +272,39 @@ export class HybridDiffEngine {
   }
 
   async refreshDiff(sessionId: string, workspaceRootOverride?: string): Promise<FileDiffEntry[]> {
+    const active = this.inflightRefresh.get(sessionId)
+    if (active) {
+      this.pendingRefresh.set(sessionId, workspaceRootOverride)
+      return active
+    }
+
+    const run = (async (): Promise<FileDiffEntry[]> => {
+      let lastEntries: FileDiffEntry[] = []
+      let nextOverride = workspaceRootOverride
+      while (true) {
+        lastEntries = await this.executeRefresh(sessionId, nextOverride)
+        if (!this.pendingRefresh.has(sessionId)) {
+          return lastEntries
+        }
+        nextOverride = this.pendingRefresh.get(sessionId)
+        this.pendingRefresh.delete(sessionId)
+      }
+    })()
+
+    this.inflightRefresh.set(sessionId, run)
+    try {
+      return await run
+    } finally {
+      if (this.inflightRefresh.get(sessionId) === run) {
+        this.inflightRefresh.delete(sessionId)
+      }
+    }
+  }
+
+  private async executeRefresh(
+    sessionId: string,
+    workspaceRootOverride?: string,
+  ): Promise<FileDiffEntry[]> {
     const snap = this.store.getSnapshot(sessionId, workspaceRootOverride)
     const workspaceRoot = workspaceRootOverride || snap.workspaceRoot
     const isGit = await this.detectGitRepo(workspaceRoot)
@@ -523,5 +559,6 @@ export class HybridDiffEngine {
       clearTimeout(timer)
     }
     this.timers.clear()
+    this.pendingRefresh.clear()
   }
 }

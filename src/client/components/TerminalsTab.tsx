@@ -1,8 +1,8 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type {
-  SessionVizSnapshot,
   TerminalCommandEntry,
   TerminalCommandStatus,
+  TerminalSnapshot,
 } from '../../shared/types.js'
 import {
   collectTerminalMatches,
@@ -15,6 +15,9 @@ import { badgeStyle, buttonStyle, theme } from '../theme.js'
 import { HighlightText } from './HighlightText.js'
 
 type StatusFilter = 'all' | 'running' | 'failed'
+
+const DEFAULT_VISIBLE_CARDS = 25
+const VISIBLE_CARDS_STEP = 25
 
 function isFailureStatus(status: TerminalCommandStatus): boolean {
   return status === 'failed' || status === 'timed_out' || status === 'aborted'
@@ -30,10 +33,17 @@ function formatDuration(ms: number): string {
   return `${min}m ${rem}s`
 }
 
-function entryDurationText(entry: TerminalCommandEntry, now: number): string {
-  if (entry.status === 'running') {
-    return formatDuration(now - entry.startedAt)
-  }
+function LiveDuration({ startedAt }: { startedAt: number }) {
+  const [now, setNow] = useState(() => Date.now())
+  useEffect(() => {
+    setNow(Date.now())
+    const timer = setInterval(() => setNow(Date.now()), 1000)
+    return () => clearInterval(timer)
+  }, [startedAt])
+  return <span>{formatDuration(now - startedAt)}</span>
+}
+
+function settledDurationText(entry: TerminalCommandEntry): string {
   if (typeof entry.durationMs === 'number') {
     return formatDuration(entry.durationMs)
   }
@@ -147,7 +157,7 @@ function CopyButton({ label, text }: { label: string; text: string }) {
   )
 }
 
-function StreamBlock({
+const StreamBlock = memo(function StreamBlock({
   lines,
   stream,
   entryId,
@@ -165,10 +175,15 @@ function StreamBlock({
   truncatedLines: number
   wrap: boolean
   searchQuery: string
-  lineGlobalIndexMap: Map<string, number>
+  lineGlobalIndexMap: Map<string, number> | null
   activeGlobalIndex: number | undefined
 }) {
   const isStderr = stream === 'stderr'
+  const plainText = useMemo(
+    () => (searchQuery ? '' : lines.map(stripAnsi).join('\n')),
+    [lines, searchQuery],
+  )
+
   return (
     <div
       style={{
@@ -213,46 +228,51 @@ function StreamBlock({
           overflowWrap: wrap ? 'anywhere' : 'normal',
         }}
       >
-        {lines.map((rawLine, i) => {
-          const clean = stripAnsi(rawLine)
-          const lineGlobalIdx = lineGlobalIndexMap.get(`${terminalId}:${entryId}:${stream}:${i}`)
-          const isActive = lineGlobalIdx !== undefined && lineGlobalIdx === activeGlobalIndex
-          const hasMatch = lineGlobalIdx !== undefined
-          return (
-            <div
-              key={i}
-              data-term-match-idx={lineGlobalIdx}
-              style={{
-                minHeight: '1.48em',
-                backgroundColor: isActive
-                  ? 'rgba(245, 165, 36, 0.22)'
-                  : hasMatch
-                    ? 'rgba(245, 165, 36, 0.08)'
-                    : undefined,
-                boxShadow: isActive ? `inset 3px 0 0 ${theme.warning}` : undefined,
-                paddingLeft: isActive ? '4px' : undefined,
-              }}
-            >
-              {hasMatch ? (
-                <HighlightText text={clean} query={searchQuery} active={isActive} />
-              ) : (
-                clean
-              )}
-            </div>
-          )
-        })}
+        {!searchQuery ? (
+          plainText
+        ) : (
+          lines.map((rawLine, i) => {
+            const clean = stripAnsi(rawLine)
+            const lineGlobalIdx = lineGlobalIndexMap?.get(
+              `${terminalId}:${entryId}:${stream}:${i}`,
+            )
+            const isActive = lineGlobalIdx !== undefined && lineGlobalIdx === activeGlobalIndex
+            const hasMatch = lineGlobalIdx !== undefined
+            return (
+              <div
+                key={i}
+                data-term-match-idx={lineGlobalIdx}
+                style={{
+                  minHeight: '1.48em',
+                  backgroundColor: isActive
+                    ? 'rgba(245, 165, 36, 0.22)'
+                    : hasMatch
+                      ? 'rgba(245, 165, 36, 0.08)'
+                      : undefined,
+                  boxShadow: isActive ? `inset 3px 0 0 ${theme.warning}` : undefined,
+                  paddingLeft: isActive ? '4px' : undefined,
+                }}
+              >
+                {hasMatch ? (
+                  <HighlightText text={clean} query={searchQuery} active={isActive} />
+                ) : (
+                  clean
+                )}
+              </div>
+            )
+          })
+        )}
       </pre>
     </div>
   )
-}
+})
 
-function CommandCard({
+const CommandCard = memo(function CommandCard({
   entry,
   terminalId,
   expanded,
   onToggle,
   wrap,
-  now,
   searchQuery,
   headerGlobalIdx,
   activeGlobalIndex,
@@ -262,19 +282,17 @@ function CommandCard({
   entry: TerminalCommandEntry
   terminalId: string
   expanded: boolean
-  onToggle: () => void
+  onToggle: (entryId: string, currentlyExpanded: boolean) => void
   wrap: boolean
-  now: number
   searchQuery: string
   headerGlobalIdx: number | undefined
   activeGlobalIndex: number | undefined
-  lineGlobalIndexMap: Map<string, number>
+  lineGlobalIndexMap: Map<string, number> | null
   hasActiveMatchInside: boolean
 }) {
   const [cmdExpanded, setCmdExpanded] = useState(false)
   const meta = statusMeta(entry)
   const title = deriveCardTitle(entry)
-  const duration = entryDurationText(entry, now)
   const cmdLines = entry.command.split(/\r?\n/)
   const isLongCmd = cmdLines.length > 2
   const displayedCmd =
@@ -282,6 +300,7 @@ function CommandCard({
   const hasStdout = entry.stdout.length > 0
   const hasStderr = entry.stderr.length > 0
   const combinedOutput = useMemo(() => {
+    if (!expanded) return ''
     const parts: string[] = []
     if (hasStdout) parts.push(entry.stdout.map(stripAnsi).join('\n'))
     if (hasStderr) {
@@ -292,13 +311,15 @@ function CommandCard({
       )
     }
     return parts.join('\n')
-  }, [entry.stdout, entry.stderr, hasStdout, hasStderr])
+  }, [expanded, entry.stdout, entry.stderr, hasStdout, hasStderr])
   const totalLines = entry.stdout.length + entry.stderr.length
   const showErrorBanner =
     Boolean(entry.error) && !entry.stderr.some((l) => l.includes(entry.error!))
 
   const isHeaderActive =
     headerGlobalIdx !== undefined && headerGlobalIdx === activeGlobalIndex
+
+  const durationLabel = entry.status !== 'running' ? settledDurationText(entry) : ''
 
   return (
     <div
@@ -322,7 +343,7 @@ function CommandCard({
       <button
         type="button"
         data-term-match-idx={headerGlobalIdx}
-        onClick={onToggle}
+        onClick={() => onToggle(entry.id, expanded)}
         style={{
           width: '100%',
           display: 'flex',
@@ -382,7 +403,11 @@ function CommandCard({
             color: theme.textSecondary,
           }}
         >
-          {duration && <span>{duration}</span>}
+          {entry.status === 'running' ? (
+            <LiveDuration startedAt={entry.startedAt} />
+          ) : (
+            durationLabel && <span>{durationLabel}</span>
+          )}
           <span style={{ fontSize: '10px' }}>{expanded ? '▾' : '▸'}</span>
         </div>
       </button>
@@ -444,7 +469,13 @@ function CommandCard({
                   {compactCwd(entry.cwd)}
                 </span>
               )}
-              <span>{totalLines > 0 ? `${totalLines} 行输出` : entry.status === 'running' ? '等待输出…' : '无输出'}</span>
+              <span>
+                {totalLines > 0
+                  ? `${totalLines} 行输出`
+                  : entry.status === 'running'
+                    ? '等待输出…'
+                    : '无输出'}
+              </span>
             </div>
 
             <div style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', flexShrink: 0 }}>
@@ -568,18 +599,17 @@ function CommandCard({
       )}
     </div>
   )
-}
+})
 
-export function TerminalsTab({
-  snapshot,
+export const TerminalsTab = memo(function TerminalsTab({
+  terminals,
   searchQuery = '',
   activeMatchIndex = 0,
 }: {
-  snapshot: SessionVizSnapshot
+  terminals: TerminalSnapshot[]
   searchQuery?: string
   activeMatchIndex?: number
 }) {
-  const { terminals } = snapshot
   const visibleTerminals = useMemo(
     () => filterTerminals(terminals, searchQuery),
     [terminals, searchQuery],
@@ -590,6 +620,13 @@ export function TerminalsTab({
   )
 
   const { lineGlobalIndexMap, entryHeaderIndexMap, termHeaderIndexMap } = useMemo(() => {
+    if (!searchQuery || matches.length === 0) {
+      return {
+        lineGlobalIndexMap: null as Map<string, number> | null,
+        entryHeaderIndexMap: null as Map<string, number> | null,
+        termHeaderIndexMap: null as Map<string, number> | null,
+      }
+    }
     const lineMap = new Map<string, number>()
     const entryMap = new Map<string, number>()
     const termMap = new Map<string, number>()
@@ -607,7 +644,7 @@ export function TerminalsTab({
       entryHeaderIndexMap: entryMap,
       termHeaderIndexMap: termMap,
     }
-  }, [matches])
+  }, [searchQuery, matches])
 
   const activeMatch =
     searchQuery && matches.length > 0
@@ -619,6 +656,7 @@ export function TerminalsTab({
   const [wrapLines, setWrapLines] = useState(false)
   const [bulkExpand, setBulkExpand] = useState<'auto' | 'all' | 'none'>('auto')
   const [manualOverrides, setManualOverrides] = useState<Record<string, boolean>>({})
+  const [visibleLimit, setVisibleLimit] = useState(DEFAULT_VISIBLE_CARDS)
   const containerRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
@@ -636,26 +674,14 @@ export function TerminalsTab({
   const active =
     visibleTerminals.find((t) => t.terminalId === selectedId) ?? visibleTerminals[0]
 
-  const isLegacy = Boolean(active && (!active.entries || active.entries.length === 0) && active.lines.length > 0)
+  const isLegacy = Boolean(
+    active && (!active.entries || active.entries.length === 0) && active.lines.length > 0,
+  )
 
   const orderedEntries = useMemo(() => {
     if (!active) return []
     return [...getTerminalEntries(active)].reverse()
   }, [active])
-
-  const hasRunningEntry = useMemo(
-    () => orderedEntries.some((e) => e.status === 'running'),
-    [orderedEntries],
-  )
-  const [now, setNow] = useState(() => Date.now())
-  useEffect(() => {
-    if (!hasRunningEntry) return
-    setNow(Date.now())
-    const timer = setInterval(() => {
-      setNow(Date.now())
-    }, 1000)
-    return () => clearInterval(timer)
-  }, [hasRunningEntry])
 
   const counts = useMemo(() => {
     let running = 0
@@ -676,7 +702,7 @@ export function TerminalsTab({
     })
   }, [orderedEntries, statusFilter, searchQuery])
 
-  // Auto-expand card containing active search match
+  // Auto-expand card and grow visible window when active search match falls beyond current limit
   useEffect(() => {
     if (!searchQuery || !activeMatch?.entryId) return
     const targetId = activeMatch.entryId
@@ -684,7 +710,11 @@ export function TerminalsTab({
       if (prev[targetId] === true) return prev
       return { ...prev, [targetId]: true }
     })
-  }, [searchQuery, activeMatch?.globalIndex, activeMatch?.entryId])
+    const idx = filteredEntries.findIndex((e) => e.id === targetId)
+    if (idx >= 0 && idx >= visibleLimit) {
+      setVisibleLimit(idx + VISIBLE_CARDS_STEP)
+    }
+  }, [searchQuery, activeMatch?.globalIndex, activeMatch?.entryId, filteredEntries, visibleLimit])
 
   useEffect(() => {
     if (!searchQuery || !activeMatch || active?.terminalId !== activeMatch.terminalId) return
@@ -705,7 +735,14 @@ export function TerminalsTab({
       }
     })
     return () => cancelAnimationFrame(raf)
-  }, [searchQuery, activeMatch?.globalIndex, activeMatch?.terminalId, active?.terminalId, filteredEntries.length])
+  }, [
+    searchQuery,
+    activeMatch?.globalIndex,
+    activeMatch?.terminalId,
+    active?.terminalId,
+    filteredEntries.length,
+    visibleLimit,
+  ])
 
   const resolveExpanded = (entry: TerminalCommandEntry, idx: number): boolean => {
     if (manualOverrides[entry.id] !== undefined) {
@@ -722,12 +759,18 @@ export function TerminalsTab({
     )
   }
 
-  const toggleCard = (entryId: string, currentlyExpanded: boolean): void => {
+  const toggleCard = useCallback((entryId: string, currentlyExpanded: boolean): void => {
     setManualOverrides((prev) => ({ ...prev, [entryId]: !currentlyExpanded }))
-  }
+  }, [])
+
+  const displayedEntries = useMemo(
+    () => filteredEntries.slice(0, visibleLimit),
+    [filteredEntries, visibleLimit],
+  )
+  const hiddenCount = Math.max(0, filteredEntries.length - displayedEntries.length)
 
   const toggleBulkExpand = (): void => {
-    const anyCollapsed = filteredEntries.some((e, i) => !resolveExpanded(e, i))
+    const anyCollapsed = displayedEntries.some((e, i) => !resolveExpanded(e, i))
     setManualOverrides({})
     setBulkExpand(anyCollapsed ? 'all' : 'none')
   }
@@ -767,7 +810,7 @@ export function TerminalsTab({
   }
 
   const allExpanded =
-    filteredEntries.length > 0 && filteredEntries.every((e, i) => resolveExpanded(e, i))
+    displayedEntries.length > 0 && displayedEntries.every((e, i) => resolveExpanded(e, i))
 
   return (
     <div ref={containerRef} style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
@@ -775,7 +818,7 @@ export function TerminalsTab({
       {visibleTerminals.length > 1 && (
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
           {visibleTerminals.map((term) => {
-            const termHeaderIdx = termHeaderIndexMap.get(term.terminalId)
+            const termHeaderIdx = termHeaderIndexMap?.get(term.terminalId)
             const isHeaderActive =
               termHeaderIdx !== undefined && termHeaderIdx === activeMatch?.globalIndex
             const count = term.entries?.length ?? 0
@@ -784,7 +827,10 @@ export function TerminalsTab({
                 key={term.terminalId}
                 type="button"
                 data-term-match-idx={termHeaderIdx}
-                onClick={() => setSelectedId(term.terminalId)}
+                onClick={() => {
+                  setSelectedId(term.terminalId)
+                  setVisibleLimit(DEFAULT_VISIBLE_CARDS)
+                }}
                 style={{
                   ...buttonStyle(active.terminalId === term.terminalId),
                   padding: '4px 9px',
@@ -860,7 +906,7 @@ export function TerminalsTab({
           >
             自动换行
           </button>
-          {filteredEntries.length > 0 && (
+          {displayedEntries.length > 0 && (
             <button
               type="button"
               onClick={toggleBulkExpand}
@@ -888,7 +934,7 @@ export function TerminalsTab({
       )}
 
       {/* Command Cards Stream */}
-      {filteredEntries.length === 0 ? (
+      {displayedEntries.length === 0 ? (
         <div
           style={{
             padding: '16px 12px',
@@ -909,7 +955,7 @@ export function TerminalsTab({
         </div>
       ) : (
         <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-          {filteredEntries.map((entry, idx) => {
+          {displayedEntries.map((entry, idx) => {
             const expanded = resolveExpanded(entry, idx)
             const hasActiveMatchInside = Boolean(
               activeMatch &&
@@ -922,17 +968,35 @@ export function TerminalsTab({
                 entry={entry}
                 terminalId={active.terminalId}
                 expanded={expanded}
-                onToggle={() => toggleCard(entry.id, expanded)}
+                onToggle={toggleCard}
                 wrap={wrapLines}
-                now={now}
                 searchQuery={searchQuery}
-                headerGlobalIdx={entryHeaderIndexMap.get(`${active.terminalId}:${entry.id}`)}
+                headerGlobalIdx={entryHeaderIndexMap?.get(`${active.terminalId}:${entry.id}`)}
                 activeGlobalIndex={activeMatch?.globalIndex}
                 lineGlobalIndexMap={lineGlobalIndexMap}
                 hasActiveMatchInside={hasActiveMatchInside}
               />
             )
           })}
+        </div>
+      )}
+
+      {hiddenCount > 0 && (
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px', padding: '4px 0' }}>
+          <button
+            type="button"
+            onClick={() => setVisibleLimit((n) => n + VISIBLE_CARDS_STEP)}
+            style={{ ...buttonStyle(false), padding: '4px 10px', fontSize: '11px' }}
+          >
+            显示更早的命令（还有 {hiddenCount} 条）
+          </button>
+          <button
+            type="button"
+            onClick={() => setVisibleLimit(filteredEntries.length)}
+            style={{ ...buttonStyle(false), padding: '4px 10px', fontSize: '11px' }}
+          >
+            显示全部
+          </button>
         </div>
       )}
 
@@ -943,4 +1007,4 @@ export function TerminalsTab({
       )}
     </div>
   )
-}
+})

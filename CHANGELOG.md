@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.1.2 - 2026-12-21
+
+### Fixed
+- Mark `update_focus` and `update_steps` as `isConcurrencySafe: () => true` so DSH schedules them in parallel instead of exclusive serial barriers.
+- Remove PTC/`ops_discover_tool`/`run_code` instructions from the system prompt section, soften guidance to strictly optional UI helpers (never altering strategy or spawning subagents), and relocate section order from `505` to `8900`.
+- Wrap `tools/pre-execute` and `tools/post-execute` observer bodies in `try/catch` so plugin errors can never block or corrupt host tool calls.
+- Narrow `deriveFallbackFocus` subagent detection to `subagent` / `subagent_*` instead of matching any tool name containing `agent`.
+- Eliminate 50+ terminal command lag by coalescing `recordToolStart` into one WS event, skipping unchanged `files.updated` broadcasts, writing compact JSON snapshots with a 600ms debounce, RAF-batching client deltas in `useTaskViz`, isolating the 1s live timer to running cards only, rendering unsearched command streams as a single text node inside `<pre>`, memoizing `TerminalsTab` / `CommandCard` / `StreamBlock` (receiving only `terminals`), and windowing visible cards to the latest 25 with "show older" controls.
+
+### Improved
+- Add a zero-dependency safe React Markdown renderer (`src/client/markdown.ts` & `src/client/components/MarkdownView.tsx`) for `ArtifactsTab` with headings, fenced code blocks (copy button), tables, checklists, blockquotes, and safe URL filtering, plus `预览` / `源码` toggle (including HTML source view) and one-click `复制内容` / `复制路径`.
+- Upgrade `FilesTab` with status filters (`全部` / `新增` / `修改` / `删除`), dual-column old/new diff line numbers (`src/client/diff-lines.ts`), per-file `复制路径` / `复制 Patch` actions, 250-line patch truncation with auto-expand on search match, and 25-file list windowing.
+- Isolate slice props and `React.memo` across `ProgressTab`, `FilesTab`, `ArtifactsTab`, and `TerminalsTab`, and move `ProgressTab`'s 1s live timer into a leaf component mounted only on running/waiting subagents.
+- Skip redundant pre-write file baselines in Git repos, coalesce concurrent `refreshDiff` calls per session, and add idle-session LRU flush/eviction (`MAX_RESIDENT_SESSIONS = 16`) in `TaskVizStore`.
+- Make `write_artifact` `kind` and `summary` optional with automatic inference (filename-based `kind`, HTML `<title>`/`<h1>` or first Markdown heading/line `summary`), clarify its non-blocking deliverable use case vs. `requestFeedback: true` review gate in both tool description and prompt guidance (under `standard`/`cordis`).
+
 ## 0.1.1 - 2026-12-20
 
 ### Fixed

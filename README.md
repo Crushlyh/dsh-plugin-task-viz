@@ -102,10 +102,10 @@ Add a `config:` block under the `task-viz` entry in your profile's `cordis.patch
 
 ```bash
 # Desktop profile
-dsh plugin --profile desktop add https://github.com/Crushlyh/dsh-plugin-task-viz/releases/download/v0.1.1/dsh-plugin-task-viz-0.1.1.tgz
+dsh plugin --profile desktop add https://github.com/Crushlyh/dsh-plugin-task-viz/releases/download/v0.1.2/dsh-plugin-task-viz-0.1.2.tgz
 
 # Web profile
-dsh plugin --profile web add https://github.com/Crushlyh/dsh-plugin-task-viz/releases/download/v0.1.1/dsh-plugin-task-viz-0.1.1.tgz
+dsh plugin --profile web add https://github.com/Crushlyh/dsh-plugin-task-viz/releases/download/v0.1.2/dsh-plugin-task-viz-0.1.2.tgz
 ```
 
 ### Option B: Install directly from GitHub

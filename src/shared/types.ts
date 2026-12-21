@@ -189,9 +189,9 @@ export interface UpdateStepsInput {
 
 export interface WriteArtifactInput {
   name: string
-  kind: ArtifactKind
+  kind?: ArtifactKind
   content: string
-  summary: string
+  summary?: string
   userFacing?: boolean
   requestFeedback?: boolean
   overwrite?: boolean
@@ -285,6 +285,7 @@ export interface DshToolDefinition<TArgs = Record<string, unknown>, TOut = unkno
   host?: 'independent' | string
   description: string
   parameters: Record<string, unknown>
+  isConcurrencySafe?: (args: unknown) => boolean
   output?: {
     schema: Record<string, unknown>
     render?: (args: TArgs, value: TOut) => Array<{ type: 'text'; text: string }>

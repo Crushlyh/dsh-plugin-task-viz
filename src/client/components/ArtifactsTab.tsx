@@ -1,29 +1,93 @@
-import { useEffect, useState } from 'react'
-import type { ArtifactMeta, SessionVizSnapshot } from '../../shared/types.js'
+import { memo, useEffect, useRef, useState } from 'react'
+import type { ArtifactMeta, PendingReviewState } from '../../shared/types.js'
 import { filterArtifacts } from '../search.js'
 import { badgeStyle, buttonStyle, theme } from '../theme.js'
 import { HighlightText } from './HighlightText.js'
+import { MarkdownView } from './MarkdownView.js'
 
-export function ArtifactsTab({
-  snapshot,
+async function copyText(text: string): Promise<boolean> {
+  try {
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text)
+      return true
+    }
+  } catch {
+    // Ignore clipboard restrictions
+  }
+  return false
+}
+
+function SmallCopyButton({
+  label,
+  text,
+  title,
+}: {
+  label: string
+  text: string
+  title?: string
+}) {
+  const [copied, setCopied] = useState(false)
+  const timerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current) clearTimeout(timerRef.current)
+    }
+  }, [])
+
+  const onClick = (): void => {
+    void copyText(text).then((ok) => {
+      if (!ok) return
+      setCopied(true)
+      if (timerRef.current) clearTimeout(timerRef.current)
+      timerRef.current = setTimeout(() => setCopied(false), 1500)
+    })
+  }
+
+  return (
+    <button
+      type="button"
+      title={title}
+      onClick={onClick}
+      style={{
+        border: `1px solid ${copied ? theme.success : theme.borderSubtle}`,
+        background: 'transparent',
+        color: copied ? theme.success : theme.textSecondary,
+        borderRadius: '4px',
+        padding: '2px 6px',
+        fontSize: '10px',
+        cursor: 'pointer',
+        lineHeight: 1.3,
+        flexShrink: 0,
+      }}
+    >
+      {copied ? '已复制' : label}
+    </button>
+  )
+}
+
+export const ArtifactsTab = memo(function ArtifactsTab({
+  artifacts,
+  pendingReview,
   searchQuery = '',
   activeMatchIndex = 0,
   readArtifact,
   onResolveReview,
 }: {
-  snapshot: SessionVizSnapshot
+  artifacts: ArtifactMeta[]
+  pendingReview: PendingReviewState | null
   searchQuery?: string
   activeMatchIndex?: number
   readArtifact: (artifactId: string) => Promise<{ meta: ArtifactMeta; content: string }>
   onResolveReview: (reviewId: string, approved: boolean, feedback?: string) => Promise<void>
 }) {
-  const { artifacts, pendingReview } = snapshot
   const visibleArtifacts = filterArtifacts(artifacts, searchQuery)
   const [selectedId, setSelectedId] = useState<string | undefined>(undefined)
   const [content, setContent] = useState<string>('')
   const [loading, setLoading] = useState(false)
   const [feedback, setFeedback] = useState('')
   const [submitting, setSubmitting] = useState(false)
+  const [viewMode, setViewMode] = useState<'preview' | 'source'>('preview')
 
   const clampedIdx =
     searchQuery && visibleArtifacts.length > 0
@@ -81,6 +145,10 @@ export function ArtifactsTab({
       setSubmitting(false)
     }
   }
+
+  const canTogglePreview = selectedMeta !== undefined && selectedMeta.kind !== 'diagram'
+  const showRendered =
+    canTogglePreview && viewMode === 'preview'
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', height: '100%' }}>
@@ -155,45 +223,105 @@ export function ArtifactsTab({
                 overflow: 'hidden',
               }}
             >
+              {/* Artifact Header */}
               <div
                 style={{
                   padding: '8px 10px',
                   borderBottom: `1px solid ${theme.border}`,
                   display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: '8px',
+                  flexDirection: 'column',
+                  gap: '6px',
                 }}
               >
-                <div style={{ fontSize: '12px', fontWeight: 600 }}>
-                  {searchQuery ? (
-                    <HighlightText
-                      text={selectedMeta.summary}
-                      query={searchQuery}
-                      active={
-                        clampedIdx >= 0 && visibleArtifacts[clampedIdx]?.id === selectedMeta.id
-                      }
-                    />
-                  ) : (
-                    selectedMeta.summary
-                  )}
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: '8px',
+                  }}
+                >
+                  <div style={{ fontSize: '12px', fontWeight: 600, minWidth: 0, flex: 1 }}>
+                    {searchQuery ? (
+                      <HighlightText
+                        text={selectedMeta.summary}
+                        query={searchQuery}
+                        active={
+                          clampedIdx >= 0 && visibleArtifacts[clampedIdx]?.id === selectedMeta.id
+                        }
+                      />
+                    ) : (
+                      selectedMeta.summary
+                    )}
+                  </div>
+                  <span style={badgeStyle(theme.accent)}>{selectedMeta.kind}</span>
                 </div>
-                <span style={badgeStyle(theme.accent)}>{selectedMeta.kind}</span>
+
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: '6px',
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  {canTogglePreview ? (
+                    <div style={{ display: 'inline-flex', gap: '4px' }}>
+                      <button
+                        type="button"
+                        onClick={() => setViewMode('preview')}
+                        style={{
+                          ...buttonStyle(viewMode === 'preview'),
+                          padding: '2px 7px',
+                          fontSize: '10px',
+                        }}
+                      >
+                        预览
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setViewMode('source')}
+                        style={{
+                          ...buttonStyle(viewMode === 'source'),
+                          padding: '2px 7px',
+                          fontSize: '10px',
+                        }}
+                      >
+                        源码
+                      </button>
+                    </div>
+                  ) : (
+                    <span style={{ fontSize: '10px', color: theme.textSecondary }}>纯文本源码</span>
+                  )}
+
+                  <div style={{ display: 'inline-flex', gap: '4px', flexShrink: 0 }}>
+                    {content && !loading && (
+                      <SmallCopyButton label="复制内容" text={content} />
+                    )}
+                    <SmallCopyButton
+                      label="复制路径"
+                      text={selectedMeta.path}
+                      title={selectedMeta.path}
+                    />
+                  </div>
+                </div>
               </div>
 
-              {selectedMeta.kind === 'html' ? (
-                loading ? (
-                  <div style={{ padding: '12px', fontSize: '12px', color: theme.textSecondary }}>
-                    正在加载 HTML 预览...
-                  </div>
-                ) : (
-                  <iframe
-                    title={selectedMeta.name}
-                    sandbox="allow-scripts"
-                    srcDoc={content}
-                    style={{ width: '100%', flex: 1, minHeight: '280px', border: 'none', backgroundColor: '#ffffff' }}
-                  />
-                )
+              {/* Artifact Body */}
+              {loading ? (
+                <div style={{ padding: '12px', fontSize: '12px', color: theme.textSecondary }}>
+                  正在读取内容...
+                </div>
+              ) : selectedMeta.kind === 'html' && showRendered ? (
+                <iframe
+                  title={selectedMeta.name}
+                  sandbox="allow-scripts"
+                  srcDoc={content}
+                  style={{ width: '100%', flex: 1, minHeight: '280px', border: 'none', backgroundColor: '#ffffff' }}
+                />
+              ) : showRendered ? (
+                <MarkdownView content={content} searchQuery={searchQuery} />
               ) : (
                 <pre
                   style={{
@@ -202,14 +330,15 @@ export function ArtifactsTab({
                     flex: 1,
                     overflow: 'auto',
                     whiteSpace: 'pre-wrap',
-                    wordBreak: 'break-word',
-                    fontFamily: selectedMeta.kind === 'diagram' ? theme.mono : 'inherit',
-                    fontSize: '12px',
-                    lineHeight: 1.55,
+                    overflowWrap: 'anywhere',
+                    fontFamily: theme.mono,
+                    fontSize: '11.5px',
+                    lineHeight: 1.5,
                     color: theme.textPrimary,
+                    backgroundColor: theme.bgBase,
                   }}
                 >
-                  {loading ? '正在读取内容...' : content}
+                  {content}
                 </pre>
               )}
             </div>
@@ -272,4 +401,4 @@ export function ArtifactsTab({
       )}
     </div>
   )
-}
+})

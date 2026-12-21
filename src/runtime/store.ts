@@ -20,6 +20,7 @@ import type {
 export const MAX_TERMINAL_ENTRIES = 80
 export const MAX_COMMAND_STREAM_LINES = 200
 export const MAX_COMMAND_STREAM_BYTES = 32 * 1024
+export const MAX_RESIDENT_SESSIONS = 16
 
 export function trimCommandStream(
   raw: string,
@@ -75,6 +76,7 @@ interface SessionRecord {
   baselines: Map<string, { text: string; binary: boolean } | null>
   persistTimer?: ReturnType<typeof setTimeout>
   hydrated: boolean
+  lastAccessedAt: number
 }
 
 export type DeltaListener = (event: VizDeltaEvent) => void
@@ -108,13 +110,21 @@ export function sanitizeArtifactName(raw: string): string {
 
 export class TaskVizStore {
   private readonly config: ResolvedTaskVizConfig
+  private readonly maxResidentSessions: number
   private readonly sessions = new Map<string, SessionRecord>()
   private readonly listeners = new Map<string, Set<DeltaListener>>()
   private readonly globalListeners = new Set<DeltaListener>()
+  private readonly pendingFlushes = new Map<string, Promise<void>>()
   private disposed = false
 
-  constructor(config: ResolvedTaskVizConfig) {
+  constructor(config: ResolvedTaskVizConfig, options?: { maxResidentSessions?: number }) {
     this.config = config
+    this.maxResidentSessions =
+      options?.maxResidentSessions !== undefined &&
+      Number.isInteger(options.maxResidentSessions) &&
+      options.maxResidentSessions >= 1
+        ? options.maxResidentSessions
+        : MAX_RESIDENT_SESSIONS
   }
 
   private vizDir(): string {
@@ -162,6 +172,7 @@ export class TaskVizStore {
 
   private ensureRecord(sessionId: string, workspaceRoot = process.cwd()): SessionRecord {
     const safeId = sanitizeSessionId(sessionId)
+    const now = Date.now()
     let rec = this.sessions.get(safeId)
     if (!rec) {
       rec = {
@@ -169,22 +180,64 @@ export class TaskVizStore {
         terminals: new Map(),
         baselines: new Map(),
         hydrated: false,
+        lastAccessedAt: now,
       }
       this.sessions.set(safeId, rec)
-    } else if (
-      workspaceRoot &&
-      workspaceRoot !== process.cwd() &&
-      (!rec.snapshot.workspaceRoot ||
-        rec.snapshot.workspaceRoot === process.cwd() ||
-        rec.snapshot.workspaceRoot !== workspaceRoot)
-    ) {
-      rec.snapshot.workspaceRoot = workspaceRoot
+      this.evictIdleSessionsIfNeeded(safeId)
+    } else {
+      rec.lastAccessedAt = now
+      if (
+        workspaceRoot &&
+        workspaceRoot !== process.cwd() &&
+        (!rec.snapshot.workspaceRoot ||
+          rec.snapshot.workspaceRoot === process.cwd() ||
+          rec.snapshot.workspaceRoot !== workspaceRoot)
+      ) {
+        rec.snapshot.workspaceRoot = workspaceRoot
+      }
     }
     return rec
   }
 
+  private isSessionEvictable(id: string, rec: SessionRecord): boolean {
+    if ((this.listeners.get(id)?.size ?? 0) > 0) return false
+    if (rec.snapshot.pendingReview !== null) return false
+    if (rec.snapshot.focus.activeToolCount > 0) return false
+    for (const term of rec.terminals.values()) {
+      if (term.status === 'running') return false
+    }
+    return true
+  }
+
+  private evictIdleSessionsIfNeeded(excludeSessionId?: string): void {
+    if (this.sessions.size <= this.maxResidentSessions) return
+    const candidates: Array<[string, SessionRecord]> = []
+    for (const [id, rec] of this.sessions) {
+      if (id === excludeSessionId) continue
+      if (this.isSessionEvictable(id, rec)) {
+        candidates.push([id, rec])
+      }
+    }
+    candidates.sort((a, b) => a[1].lastAccessedAt - b[1].lastAccessedAt)
+
+    for (const [id, rec] of candidates) {
+      if (this.sessions.size <= this.maxResidentSessions) break
+      if (rec.persistTimer) {
+        clearTimeout(rec.persistTimer)
+        rec.persistTimer = undefined
+      }
+      const payload = this.buildPersistPayload(rec)
+      this.sessions.delete(id)
+      void this.writeSnapshotToDisk(id, payload).catch(() => undefined)
+    }
+  }
+
   async hydrate(sessionId: string, workspaceRoot = process.cwd()): Promise<SessionVizSnapshot> {
     const safeId = sanitizeSessionId(sessionId)
+    const inflightFlush = this.pendingFlushes.get(safeId)
+    if (inflightFlush) {
+      await inflightFlush.catch(() => undefined)
+    }
     const rec = this.ensureRecord(safeId, workspaceRoot)
     if (rec.hydrated) return this.cloneSnapshot(rec)
 
@@ -264,7 +317,9 @@ export class TaskVizStore {
 
   private emit(rec: SessionRecord, event: Omit<VizDeltaEvent, 'seq' | 'sessionId'>): VizDeltaEvent {
     const seq = ++rec.snapshot.seq
-    rec.snapshot.updatedAt = Date.now()
+    const now = Date.now()
+    rec.snapshot.updatedAt = now
+    rec.lastAccessedAt = now
     const full = {
       ...event,
       sessionId: rec.snapshot.sessionId,
@@ -291,16 +346,7 @@ export class TaskVizStore {
     rec.persistTimer.unref?.()
   }
 
-  async flushSession(sessionId: string): Promise<void> {
-    const safeId = sanitizeSessionId(sessionId)
-    const rec = this.sessions.get(safeId)
-    if (!rec) return
-
-    const dir = this.vizDir()
-    await mkdir(dir, { recursive: true })
-    const target = this.snapshotPath(safeId)
-    const tmp = `${target}.${randomUUID()}.tmp`
-
+  private buildPersistPayload(rec: SessionRecord): SessionVizSnapshot {
     const trimmedTerminals: TerminalSnapshot[] = [...rec.terminals.values()].map(
       ({ lineBytes: _lb, totalBytes: _tb, entries, ...rest }) => ({
         ...rest,
@@ -323,12 +369,44 @@ export class TaskVizStore {
       }),
     )
 
-    const payload: SessionVizSnapshot = {
+    return {
       ...rec.snapshot,
       terminals: trimmedTerminals,
     }
-    await writeFile(tmp, JSON.stringify(payload, null, 2), 'utf8')
-    await rename(tmp, target)
+  }
+
+  private writeSnapshotToDisk(safeId: string, payload: SessionVizSnapshot): Promise<void> {
+    const prev = this.pendingFlushes.get(safeId)
+    const run = (async (): Promise<void> => {
+      if (prev) {
+        await prev.catch(() => undefined)
+      }
+      const dir = this.vizDir()
+      await mkdir(dir, { recursive: true })
+      const target = this.snapshotPath(safeId)
+      const tmp = `${target}.${randomUUID()}.tmp`
+      await writeFile(tmp, JSON.stringify(payload), 'utf8')
+      await rename(tmp, target)
+    })()
+    this.pendingFlushes.set(safeId, run)
+    void run.finally(() => {
+      if (this.pendingFlushes.get(safeId) === run) {
+        this.pendingFlushes.delete(safeId)
+      }
+    })
+    return run
+  }
+
+  async flushSession(sessionId: string): Promise<void> {
+    const safeId = sanitizeSessionId(sessionId)
+    const rec = this.sessions.get(safeId)
+    if (!rec) {
+      const pending = this.pendingFlushes.get(safeId)
+      if (pending) await pending
+      return
+    }
+    const payload = this.buildPersistPayload(rec)
+    await this.writeSnapshotToDisk(safeId, payload)
   }
 
   setWorkspaceGitFlag(sessionId: string, workspaceRoot: string, isGitRepo: boolean): void {
@@ -377,6 +455,35 @@ export class TaskVizStore {
       activeToolCount: nextCount,
       updatedAt: Date.now(),
     }
+    rec.snapshot.focus = next
+    this.emit(rec, { type: 'focus.updated', payload: next })
+    return next
+  }
+
+  recordToolStart(
+    sessionId: string,
+    fallbackText: string,
+    turnId?: string,
+    workspaceRoot?: string,
+  ): FocusState {
+    const rec = this.ensureRecord(sessionId, workspaceRoot)
+    const curr = rec.snapshot.focus
+    const nextCount = Math.max(0, curr.activeToolCount + 1)
+    const keepExplicit =
+      curr.source === 'explicit' && (!turnId || !curr.turnId || curr.turnId === turnId)
+    const next: FocusState = keepExplicit
+      ? {
+          ...curr,
+          activeToolCount: nextCount,
+          updatedAt: Date.now(),
+        }
+      : {
+          text: fallbackText,
+          source: 'derived',
+          ...(turnId ? { turnId } : {}),
+          activeToolCount: nextCount,
+          updatedAt: Date.now(),
+        }
     rec.snapshot.focus = next
     this.emit(rec, { type: 'focus.updated', payload: next })
     return next
@@ -467,11 +574,34 @@ export class TaskVizStore {
     return structuredClone(rec.snapshot.files)
   }
 
-  updateFilesEntries(sessionId: string, entries: FilesSnapshot['entries']): void {
+  updateFilesEntries(sessionId: string, entries: FilesSnapshot['entries']): boolean {
     const rec = this.ensureRecord(sessionId)
+    const prev = rec.snapshot.files.entries
+    if (prev.length === entries.length) {
+      let same = true
+      for (let i = 0; i < prev.length; i++) {
+        const a = prev[i]!
+        const b = entries[i]!
+        if (
+          a.path !== b.path ||
+          a.status !== b.status ||
+          a.additions !== b.additions ||
+          a.deletions !== b.deletions ||
+          a.patch !== b.patch ||
+          a.truncated !== b.truncated ||
+          a.binary !== b.binary ||
+          a.touchedBySession !== b.touchedBySession
+        ) {
+          same = false
+          break
+        }
+      }
+      if (same) return false
+    }
     rec.snapshot.files.entries = entries.map((e) => ({ ...e }))
     rec.snapshot.files.updatedAt = Date.now()
     this.emit(rec, { type: 'files.updated', payload: structuredClone(rec.snapshot.files) })
+    return true
   }
 
   getBaseline(sessionId: string, relPath: string): { text: string; binary: boolean } | null | undefined {
@@ -525,8 +655,8 @@ export class TaskVizStore {
     const meta: ArtifactMeta = {
       id: existing?.id ?? randomUUID(),
       name: safeRel,
-      kind: input.kind,
-      summary: input.summary.trim(),
+      kind: input.kind ?? 'report',
+      summary: (input.summary ?? safeRel).trim() || safeRel,
       userFacing: input.userFacing ?? true,
       requestFeedback: input.requestFeedback ?? false,
       path: realTarget,
@@ -701,7 +831,11 @@ export class TaskVizStore {
       rec.terminals.set(input.terminalId, term)
     }
 
-    const saved = structuredClone(input.entry)
+    const saved: TerminalCommandEntry = {
+      ...input.entry,
+      stdout: [...input.entry.stdout],
+      stderr: [...input.entry.stderr],
+    }
     const idx = term.entries.findIndex((e) => e.id === saved.id)
     if (idx >= 0) {
       term.entries[idx] = saved
@@ -730,7 +864,7 @@ export class TaskVizStore {
         ...(term.command ? { command: term.command } : {}),
         status: term.status,
         ...(term.exitCode !== undefined ? { exitCode: term.exitCode } : {}),
-        entry: structuredClone(saved),
+        entry: saved,
         truncatedEntries: term.truncatedEntries,
         updatedAt: term.updatedAt,
       },
@@ -748,7 +882,7 @@ export class TaskVizStore {
       }
       flushes.push(this.flushSession(rec.snapshot.sessionId).catch(() => undefined))
     }
-    await Promise.all(flushes)
+    await Promise.all([...flushes, ...this.pendingFlushes.values()])
     this.listeners.clear()
     this.globalListeners.clear()
   }

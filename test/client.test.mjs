@@ -10,6 +10,8 @@ const root = resolve(import.meta.dirname, '..')
 let tempDir
 let api
 let search
+let md
+let diffLines
 
 before(async () => {
   tempDir = mkdtempSync(join(tmpdir(), 'tv-client-test-'))
@@ -20,6 +22,8 @@ before(async () => {
     [
       `export * from ${JSON.stringify(resolve(root, 'src/client/api.ts').replaceAll('\\', '/'))}`,
       `export * from ${JSON.stringify(resolve(root, 'src/client/search.ts').replaceAll('\\', '/'))}`,
+      `export * from ${JSON.stringify(resolve(root, 'src/client/markdown.ts').replaceAll('\\', '/'))}`,
+      `export * from ${JSON.stringify(resolve(root, 'src/client/diff-lines.ts').replaceAll('\\', '/'))}`,
     ].join('\n'),
     'utf8',
   )
@@ -34,6 +38,8 @@ before(async () => {
   const mod = await import(pathToFileURL(out).href)
   api = mod
   search = mod
+  md = mod
+  diffLines = mod
 })
 
 after(() => {
@@ -584,6 +590,79 @@ test('getTerminalEntries splits legacy flat lines and collectTerminalMatches ord
       { entryId: 'new', stream: 'stdout', lineIndex: 1 },
       { entryId: 'new', stream: 'stderr', lineIndex: 0 },
       { entryId: 'old', stream: 'header', lineIndex: null },
+    ],
+  )
+})
+
+test('markdown parser supports common blocks and rejects unsafe URL schemes', () => {
+  assert.equal(md.isSafeMarkdownUrl('https://example.com'), true)
+  assert.equal(md.isSafeMarkdownUrl('http://localhost:3000'), true)
+  assert.equal(md.isSafeMarkdownUrl('mailto:dev@example.com'), true)
+  assert.equal(md.isSafeMarkdownUrl('javascript:alert(1)'), false)
+  assert.equal(md.isSafeMarkdownUrl('data:text/html,<script>alert(1)</script>'), false)
+
+  const tokens = md.parseInlineMarkdown(
+    'Use **bold**, *em*, `code`, [ok](https://example.com) and [bad](javascript:alert(1))',
+  )
+  assert.ok(tokens.some((t) => t.type === 'bold' && t.text === 'bold'))
+  assert.ok(tokens.some((t) => t.type === 'italic' && t.text === 'em'))
+  assert.ok(tokens.some((t) => t.type === 'code' && t.text === 'code'))
+  assert.ok(tokens.some((t) => t.type === 'link' && t.href === 'https://example.com'))
+  assert.equal(tokens.some((t) => t.type === 'link' && t.href.startsWith('javascript:')), false)
+
+  const sample = [
+    '# Plan Title',
+    '',
+    '> Quote line',
+    '',
+    '- [x] Done task',
+    '- [ ] Pending task',
+    '',
+    '| Col A | Col B |',
+    '| --- | --- |',
+    '| 1 | 2 |',
+    '',
+    '```ts',
+    'const x = 1',
+    '```',
+  ].join('\n')
+  const blocks = md.parseMarkdownBlocks(sample)
+  assert.deepEqual(
+    blocks.map((b) => b.type),
+    ['heading', 'blockquote', 'list', 'table', 'code'],
+  )
+  assert.equal(blocks[0].level, 1)
+  assert.equal(blocks[2].items[0].checked, true)
+  assert.equal(blocks[2].items[1].checked, false)
+  assert.equal(blocks[3].rows[0][1], '2')
+  assert.equal(blocks[4].lang, 'ts')
+})
+
+test('parseDiffLines computes accurate old and new line numbers across hunks', () => {
+  const patch = [
+    'diff --git a/demo.ts b/demo.ts',
+    '--- a/demo.ts',
+    '+++ b/demo.ts',
+    '@@ -10,3 +10,4 @@',
+    ' keep',
+    '-old',
+    '+new1',
+    '+new2',
+    ' tail',
+  ].join('\n')
+  const lines = diffLines.parseDiffLines(patch)
+  assert.deepEqual(
+    lines.map((l) => [l.kind, l.oldLine, l.newLine]),
+    [
+      ['meta', null, null],
+      ['meta', null, null],
+      ['meta', null, null],
+      ['hunk', null, null],
+      ['context', 10, 10],
+      ['del', 11, null],
+      ['add', null, 11],
+      ['add', null, 12],
+      ['context', 12, 13],
     ],
   )
 })
