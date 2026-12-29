@@ -102,10 +102,10 @@ Add a `config:` block under the `task-viz` entry in your profile's `cordis.patch
 
 ```bash
 # Desktop profile
-dsh plugin --profile desktop add https://github.com/Crushlyh/dsh-plugin-task-viz/releases/download/v0.1.2/dsh-plugin-task-viz-0.1.2.tgz
+dsh plugin --profile desktop add https://github.com/Crushlyh/dsh-plugin-task-viz/releases/download/v0.1.4/dsh-plugin-task-viz-0.1.4.tgz
 
 # Web profile
-dsh plugin --profile web add https://github.com/Crushlyh/dsh-plugin-task-viz/releases/download/v0.1.2/dsh-plugin-task-viz-0.1.2.tgz
+dsh plugin --profile web add https://github.com/Crushlyh/dsh-plugin-task-viz/releases/download/v0.1.4/dsh-plugin-task-viz-0.1.4.tgz
 ```
 
 ### Option B: Install directly from GitHub
@@ -139,7 +139,7 @@ To use all task visualization tools and terminal capture out of the box, switch 
 | `baseDir` | `~/.dsh` | Root folder for `task-viz/` snapshots and `artifacts/` |
 | `maxSteps` | `12` | Maximum checklist items accepted by `update_steps` |
 | `diffDebounceMs` | `300` | Debounce window for refreshing file diffs |
-| `snapshotDebounceMs` | `250` | Debounce window for atomic JSON snapshot writes |
+| `snapshotDebounceMs` | `600` | Debounce window for atomic JSON snapshot writes |
 | `maxPatchBytes` | `204800` | Maximum inline diff patch size in bytes before truncation |
 | `maxSnapshotBytes` | `524288` | Maximum file size in bytes eligible for pre-write snapshot diff |
 | `terminalMaxLines` | `500` | Ring buffer line cap per terminal |
@@ -148,6 +148,12 @@ To use all task visualization tools and terminal capture out of the box, switch 
 | `autoOpenOnReview` | `true` | Auto-open the right sidebar Artifacts tab when a review gate triggers |
 | `enablePromptHook` | `true` | Inject concise progress-reporting rules into system prompt |
 
+### Memory and retention
+
+- Command output shares the per-terminal budget (500 lines and 200 KiB by default). Each command stream retains up to 200 lines and 32 KiB. Older output expires first, while the latest 80 cards retain status and timing. Commands longer than 16,384 UTF-16 code units are shortened and cannot be copied from the card.
+- Each session normally retains eight terminals, protecting running jobs. Diff previews share 2 MiB and non-Git pre-write baselines share 4 MiB per session. Files remain listed with a notice when previews are limited. These limits only affect plugin history and previews.
+- See the [roadmap](ROADMAP.md) for stress tests and host verification.
+
 ## Development & Verification
 
 ```bash
@@ -155,6 +161,7 @@ npm install
 npm run typecheck
 npm run build
 npm test
+npm run test:memory
 ```
 
 ## License

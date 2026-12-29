@@ -72,6 +72,7 @@ export interface TerminalCommandEntry {
   toolName: string
   description?: string
   command: string
+  commandTruncated?: boolean
   cwd?: string
   status: TerminalCommandStatus
   exitCode?: number | null
@@ -154,10 +155,14 @@ export type VizDeltaEvent =
       type: 'terminal.appended'
       payload: {
         terminalId: string
+        removedTerminalIds?: string[]
+        removedEntryIds?: string[]
+        clearedOutputIds?: string[]
         title: string
         command?: string
         status: 'running' | 'exited'
         exitCode?: number
+        truncatedEntries?: number
         lines: string[]
         truncatedLines: number
         updatedAt: number
@@ -169,10 +174,15 @@ export type VizDeltaEvent =
       type: 'terminal.command.upserted'
       payload: {
         terminalId: string
+        removedTerminalIds?: string[]
+        removedEntryIds?: string[]
+        clearedOutputIds?: string[]
         title: string
         command?: string
         status: 'running' | 'exited'
         exitCode?: number
+        lines?: string[]
+        truncatedLines?: number
         entry: TerminalCommandEntry
         truncatedEntries: number
         updatedAt: number
@@ -299,13 +309,13 @@ export type DshDefineTool = <TArgs = Record<string, unknown>, TOut = unknown>(
 
 export interface DshWebServerService {
   register(route: {
-    auth: 'anonymous' | string
+    auth: 'required'
     kind: 'prefix' | 'exact'
     path: string
     handler: (req: DshHttpRequest, res: DshHttpResponse) => Promise<void> | void
   }): () => void
   registerUpgrade?(upgrade: {
-    auth: 'anonymous' | string
+    auth: 'required'
     path: string
     handler: (req: DshHttpRequest, socket: Duplex, head: Buffer) => void
   }): () => void

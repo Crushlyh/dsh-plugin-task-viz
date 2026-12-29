@@ -1,7 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
-import type { ArtifactMeta, SessionVizSnapshot, VizDeltaEvent } from '../../shared/types.js'
+import { useCallback, useEffect, useState } from 'react'
+import type { ArtifactMeta, SessionVizSnapshot } from '../../shared/types.js'
 import {
-  applyDeltaToSnapshot,
   readArtifactContent,
   refreshFilesDiff,
   resolveReviewRequest,
@@ -21,69 +20,37 @@ export interface UseTaskVizResult {
 export function useTaskViz(sessionId: string | undefined): UseTaskVizResult {
   const [snapshot, setSnapshot] = useState<SessionVizSnapshot | null>(null)
   const [connected, setConnected] = useState(false)
-  const pendingDeltasRef = useRef<VizDeltaEvent[]>([])
-  const rafRef = useRef<number | null>(null)
-  const microScheduledRef = useRef(false)
-
   useEffect(() => {
-    pendingDeltasRef.current = []
-    const cancelFlush = (): void => {
-      if (rafRef.current !== null && typeof cancelAnimationFrame === 'function') {
-        cancelAnimationFrame(rafRef.current)
-      }
-      rafRef.current = null
-      microScheduledRef.current = false
-    }
+    setSnapshot(null)
+    setConnected(false)
+    if (!sessionId) return
 
-    if (!sessionId) {
-      cancelFlush()
-      setSnapshot(null)
-      setConnected(false)
-      return
+    // The shared channel already applied every delta. Keep only its latest state,
+    // even when a hidden tab suspends animation frames indefinitely.
+    let pending: SessionVizSnapshot | null = null
+    let frame: number | undefined
+    const flush = () => {
+      frame = undefined
+      if (pending) setSnapshot(pending)
+      pending = null
     }
-
-    const flushPending = (): void => {
-      rafRef.current = null
-      microScheduledRef.current = false
-      const batch = pendingDeltasRef.current
-      if (batch.length === 0) return
-      pendingDeltasRef.current = []
-      setSnapshot((prev) => {
-        if (!prev) return prev
-        let next = prev
-        for (const event of batch) {
-          next = applyDeltaToSnapshot(next, event)
-        }
-        return next
-      })
-    }
-
-    const scheduleFlush = (): void => {
-      if (rafRef.current !== null || microScheduledRef.current) return
-      if (typeof requestAnimationFrame === 'function') {
-        rafRef.current = requestAnimationFrame(flushPending)
-      } else {
-        microScheduledRef.current = true
-        queueMicrotask(flushPending)
-      }
-    }
-
     const sub = subscribeSessionViz(sessionId, {
       onSnapshot: (snap) => {
-        pendingDeltasRef.current = []
-        cancelFlush()
+        pending = null
         setSnapshot(snap)
       },
-      onDelta: (event) => {
-        pendingDeltasRef.current.push(event)
-        scheduleFlush()
+      onDelta: (_, latest) => {
+        pending = latest
+        if (frame !== undefined) return
+        if (typeof requestAnimationFrame === 'function') frame = requestAnimationFrame(flush)
+        else flush()
       },
       onConnectionChange: setConnected,
     })
 
     return () => {
-      pendingDeltasRef.current = []
-      cancelFlush()
+      pending = null
+      if (frame !== undefined) cancelAnimationFrame(frame)
       sub.dispose()
     }
   }, [sessionId])

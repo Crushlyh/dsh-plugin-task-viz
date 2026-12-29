@@ -213,7 +213,7 @@ test('applyDeltaToSnapshot updates every delta event type immutably', () => {
   assert.deepEqual(s7.terminals[0].lines, ['ok'])
 })
 
-test('subscribeSessionViz shares one WebSocket and snapshot fetch per sessionId', async () => {
+test('subscribeSessionViz shares the socket snapshot and fetches only on a sequence gap', async () => {
   const prevWs = globalThis.WebSocket
   const prevFetch = globalThis.fetch
   const prevDoc = globalThis.document
@@ -260,28 +260,29 @@ test('subscribeSessionViz shares one WebSocket and snapshot fetch per sessionId'
     const received = [[], [], []]
     const connStates = [[], [], []]
     const deltas = [[], [], []]
+    const shared = []
 
     const sub1 = api.subscribeSessionViz('s-shared', {
       onSnapshot: (s) => received[0].push(s),
-      onDelta: (e) => deltas[0].push(e),
+      onDelta: (e, latest) => { deltas[0].push(e); shared.push(latest) },
       onConnectionChange: (c) => connStates[0].push(c),
     })
     const sub2 = api.subscribeSessionViz('s-shared', {
       onSnapshot: (s) => received[1].push(s),
-      onDelta: (e) => deltas[1].push(e),
+      onDelta: (e, latest) => { deltas[1].push(e); shared.push(latest) },
       onConnectionChange: (c) => connStates[1].push(c),
     })
     const sub3 = api.subscribeSessionViz('s-shared', {
       onSnapshot: (s) => received[2].push(s),
-      onDelta: (e) => deltas[2].push(e),
+      onDelta: (e, latest) => { deltas[2].push(e); shared.push(latest) },
       onConnectionChange: (c) => connStates[2].push(c),
     })
 
-    // Allow initial resync promise to settle
+    sockets[0].emitMessage({ type: 'snapshot', snapshot: makeEmptySnapshot('s-shared', 1) })
     await new Promise((r) => setTimeout(r, 10))
 
     assert.equal(sockets.length, 1)
-    assert.equal(fetchCount, 1)
+    assert.equal(fetchCount, 0)
     assert.equal(received[0].length, 1)
     assert.equal(received[1].length, 1)
     assert.equal(received[2].length, 1)
@@ -303,6 +304,16 @@ test('subscribeSessionViz shares one WebSocket and snapshot fetch per sessionId'
     assert.equal(deltas[0].length, 1)
     assert.equal(deltas[1].length, 1)
     assert.equal(deltas[2].length, 1)
+
+    assert.equal(shared.length, 3)
+    assert.equal(shared[0].focus.text, 'Broadcasted')
+    assert.ok(shared.every(snapshot => snapshot === shared[0]))
+
+    sockets[0].emitMessage({ type: 'delta', event: { seq: 4, type: 'focus.updated' } })
+    await new Promise(r => setTimeout(r, 10))
+    assert.equal(fetchCount, 1)
+    // An older HTTP snapshot must not overwrite the more recent socket state.
+    assert.equal(received[0].length, 1)
 
     // Disposing first two keeps socket open
     sub1.dispose()
@@ -665,4 +676,33 @@ test('parseDiffLines computes accurate old and new line numbers across hunks', (
       ['context', 12, 13],
     ],
   )
+})
+
+test('client mirrors runtime terminal pruning without mutating prior snapshots', () => {
+  const old = {
+    id: 'old', stdout: ['one', 'two'], stderr: ['warn'],
+    truncatedStdoutLines: 1, truncatedStderrLines: 0,
+  }
+  const before = {
+    ...makeEmptySnapshot(),
+    terminals: [
+      { terminalId: 'stale' },
+      { terminalId: 'live', lines: ['legacy'], entries: [{ id: 'evicted' }, old] },
+    ],
+  }
+  const next = api.applyDeltaToSnapshot(before, {
+    type: 'terminal.command.upserted', seq: 2,
+    payload: {
+      terminalId: 'live', entry: { id: 'new', stdout: ['ok'], stderr: [] },
+      removedTerminalIds: ['stale'], removedEntryIds: ['evicted'], clearedOutputIds: ['old'],
+      lines: [], truncatedLines: 1,
+    },
+  })
+  assert.equal(next.terminals.length, 1)
+  assert.deepEqual(next.terminals[0].lines, [])
+  assert.deepEqual(next.terminals[0].entries.map(e => e.id), ['old', 'new'])
+  assert.deepEqual(next.terminals[0].entries[0].stdout, [])
+  assert.equal(next.terminals[0].entries[0].truncatedStdoutLines, 3)
+  assert.equal(next.terminals[0].entries[0].truncatedStderrLines, 1)
+  assert.deepEqual(old.stdout, ['one', 'two'])
 })

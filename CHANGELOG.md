@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.4 - 2026-12-29
+
+### Fixed
+- Bound retained terminal streams, terminal history and diff previews. Keep command status and timing when older output expires.
+- Share a single initial WebSocket snapshot across views and use HTTP only for fallback or resynchronization. Cancel obsolete reads on session switches.
+- Require standard DSH admission on HTTP and WebSocket routes and keep the plugin's existing connection checks.
+- Release a stable download filename alongside the versioned archive.
+
+### 使用说明
+- 长日志和文件预览超出内存预算时会标明截断。保留最近 80 张命令卡片。
+- 会话切换优先使用共享连接的首个快照，减少重复加载。需要重新加载宿主才能使用新版插件。
+
 ## 0.1.3 - 2026-12-21
 
 ### Fixed

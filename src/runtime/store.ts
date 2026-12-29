@@ -16,11 +16,24 @@ import type {
   VizDeltaEvent,
   WriteArtifactInput,
 } from '../shared/types.js'
+import { createPatchBudget, MAX_BASELINE_BYTES } from './diff-budget.js'
+import { MAX_TERMINAL_ENTRIES, withoutOutput } from '../shared/terminal.js'
 
-export const MAX_TERMINAL_ENTRIES = 80
+export { MAX_TERMINAL_ENTRIES }
 export const MAX_COMMAND_STREAM_LINES = 200
 export const MAX_COMMAND_STREAM_BYTES = 32 * 1024
 export const MAX_RESIDENT_SESSIONS = 16
+
+const MAX_TERMINALS = 8
+
+// A string slice can otherwise keep the entire original shell response alive.
+function copyTail(raw: string, limit: number): string {
+  if (limit <= 0) return ''
+  const bytes = Buffer.from(raw.slice(-limit))
+  let start = Math.max(0, bytes.length - limit)
+  while (start < bytes.length && (bytes[start]! & 0xc0) === 0x80) start++
+  return bytes.toString('utf8', start)
+}
 
 export function trimCommandStream(
   raw: string,
@@ -28,31 +41,108 @@ export function trimCommandStream(
   maxBytes = MAX_COMMAND_STREAM_BYTES,
 ): { lines: string[]; truncatedLines: number } {
   if (raw === '') return { lines: [], truncatedLines: 0 }
-  const normalized = raw.replace(/\r\n/g, '\n').split('\n')
-  if (normalized.length > 1 && normalized[normalized.length - 1] === '') {
-    normalized.pop()
-  }
-
   const lines: string[] = []
-  const lineBytes: number[] = []
-  let totalBytes = 0
+  let end = raw.endsWith('\n') ? raw.length - 1 : raw.length
+  let remaining = maxBytes
   let truncatedLines = 0
 
-  for (const line of normalized) {
-    const bytes = Buffer.byteLength(line, 'utf8')
-    lines.push(line)
-    lineBytes.push(bytes)
-    totalBytes += bytes
-
-    while (lines.length > maxLines || (lines.length > 1 && totalBytes > maxBytes)) {
-      lines.shift()
-      const evicted = lineBytes.shift() ?? 0
-      totalBytes = Math.max(0, totalBytes - evicted)
-      truncatedLines += 1
+  // Scan backwards without allocating a split array proportional to the input.
+  while (end >= 0) {
+    const prev = end === 0 ? -1 : raw.lastIndexOf('\n', end - 1)
+    const stop = end < raw.length && raw[end - 1] === '\r' ? end - 1 : end
+    const line = raw.slice(prev + 1, stop)
+    const bytes = Buffer.byteLength(line)
+    if (lines.length >= maxLines || bytes > remaining) {
+      if (!lines.length && maxLines > 0) {
+        const prefix = remaining >= 3 ? '…' : ''
+        lines.push(prefix + copyTail(line, remaining - Buffer.byteLength(prefix)))
+      } else {
+        truncatedLines++
+      }
+      for (let i = prev; i >= 0; i--) if (raw[i] === '\n') truncatedLines++
+      break
     }
+    lines.push(Buffer.from(line).toString('utf8'))
+    remaining -= bytes
+    end = prev
+  }
+  return { lines: lines.reverse(), truncatedLines }
+}
+
+function streamSize(lines: string[]): number {
+  return lines.reduce((sum, line) => sum + Buffer.byteLength(line), 0)
+}
+
+function boundedEntry(entry: TerminalCommandEntry, config: ResolvedTaskVizConfig): TerminalCommandEntry {
+  const saved = { ...entry }
+  if (entry.command.length > 16_384) {
+    saved.command = Buffer.from(entry.command.slice(0, 16_384)).toString() + '…'
+    saved.commandTruncated = true
+  }
+  if (entry.error) saved.error = copyTail(entry.error, 4096)
+  let bytes = config.terminalMaxBytes
+  let lines = config.terminalMaxLines
+  // Prefer diagnostics when one command exceeds the entire terminal budget.
+  for (const stream of ['stderr', 'stdout'] as const) {
+    const key = stream === 'stderr' ? 'truncatedStderrLines' : 'truncatedStdoutLines'
+    const limit = Math.min(MAX_COMMAND_STREAM_BYTES, bytes)
+    const count = Math.min(MAX_COMMAND_STREAM_LINES, lines)
+    const input = entry[stream]
+    if (input.length > count || streamSize(input) > limit) {
+      const kept = trimCommandStream(input.join('\n') + '\n', count, limit)
+      saved[stream] = kept.lines
+      saved[key] += kept.truncatedLines
+    } else {
+      saved[stream] = [...input]
+    }
+    bytes -= streamSize(saved[stream])
+    lines -= saved[stream].length
+  }
+  return saved
+}
+
+// Command cards and legacy flat logs share the configured per-terminal budget.
+function pruneHistory(term: RingTerminalState, config: ResolvedTaskVizConfig, keepId?: string) {
+  const removedEntryIds: string[] = []
+  const clearedOutputIds: string[] = []
+  while (term.entries.length > MAX_TERMINAL_ENTRIES) {
+    const index = term.entries.findIndex(e => e.id !== keepId && e.status !== 'running')
+    const [evicted] = term.entries.splice(index < 0 ? 0 : index, 1)
+    removedEntryIds.push(evicted!.id)
+    term.truncatedEntries++
   }
 
-  return { lines, truncatedLines }
+  // Retain command, timing and exit status even when an older log expires.
+  let lines = term.lines.length
+  let bytes = term.totalBytes
+  for (const e of term.entries) {
+    lines += e.stdout.length + e.stderr.length
+    bytes += streamSize(e.stdout) + streamSize(e.stderr)
+  }
+  const overBudget = () => lines > config.terminalMaxLines || bytes > config.terminalMaxBytes
+  if (keepId) {
+    while (overBudget() && term.lines.length) {
+      const size = term.lineBytes.shift()!
+      term.lines.shift()
+      term.totalBytes -= size
+      term.truncatedLines++
+      bytes -= size
+      lines--
+    }
+  }
+  for (let i = 0; i < term.entries.length && overBudget(); i++) {
+    const e = term.entries[i]!
+    const count = e.stdout.length + e.stderr.length
+    if (!count || e.id === keepId) continue
+    lines -= count
+    bytes -= streamSize(e.stdout) + streamSize(e.stderr)
+    term.entries[i] = withoutOutput(e)
+    clearedOutputIds.push(e.id)
+  }
+  return {
+    ...(removedEntryIds.length ? { removedEntryIds } : {}),
+    ...(clearedOutputIds.length ? { clearedOutputIds } : {}),
+  }
 }
 
 interface RingTerminalState {
@@ -70,12 +160,20 @@ interface RingTerminalState {
   updatedAt: number
 }
 
+interface FileBaseline {
+  text: string
+  binary: boolean
+  omitted?: boolean
+}
+
 interface SessionRecord {
   snapshot: SessionVizSnapshot
   terminals: Map<string, RingTerminalState>
-  baselines: Map<string, { text: string; binary: boolean } | null>
+  baselines: Map<string, FileBaseline | null>
+  baselineBytes: number
   persistTimer?: ReturnType<typeof setTimeout>
   hydrated: boolean
+  hydrating?: Promise<void>
   lastAccessedAt: number
   stepsTurnEnded: boolean
   stepsTurnId?: string
@@ -181,6 +279,7 @@ export class TaskVizStore {
         snapshot: this.createEmptySnapshot(safeId, workspaceRoot),
         terminals: new Map(),
         baselines: new Map(),
+        baselineBytes: 0,
         hydrated: false,
         lastAccessedAt: now,
         stepsTurnEnded: false,
@@ -204,7 +303,7 @@ export class TaskVizStore {
 
   private isSessionEvictable(id: string, rec: SessionRecord): boolean {
     if ((this.listeners.get(id)?.size ?? 0) > 0) return false
-    if (rec.snapshot.pendingReview !== null) return false
+    if (rec.hydrating || rec.snapshot.pendingReview !== null) return false
     if (rec.snapshot.focus.activeToolCount > 0) return false
     for (const term of rec.terminals.values()) {
       if (term.status === 'running') return false
@@ -236,15 +335,30 @@ export class TaskVizStore {
   }
 
   async hydrate(sessionId: string, workspaceRoot = process.cwd()): Promise<SessionVizSnapshot> {
+    await this.ensureHydrated(sessionId, workspaceRoot)
+    return this.getSnapshot(sessionId)
+  }
+
+  async ensureHydrated(sessionId: string, workspaceRoot = process.cwd()): Promise<void> {
     const safeId = sanitizeSessionId(sessionId)
     const inflightFlush = this.pendingFlushes.get(safeId)
     if (inflightFlush) {
       await inflightFlush.catch(() => undefined)
     }
     const rec = this.ensureRecord(safeId, workspaceRoot)
-    if (rec.hydrated) return this.cloneSnapshot(rec)
+    if (rec.hydrated) return
 
-    rec.hydrated = true
+    if (rec.hydrating) return rec.hydrating
+    rec.hydrating = this.restoreSnapshot(safeId, workspaceRoot, rec)
+    try {
+      await rec.hydrating
+      rec.hydrated = true
+    } finally {
+      rec.hydrating = undefined
+    }
+  }
+
+  private async restoreSnapshot(safeId: string, workspaceRoot: string, rec: SessionRecord): Promise<void> {
     try {
       const raw = await readFile(this.snapshotPath(safeId), 'utf8')
       const parsed = JSON.parse(raw) as SessionVizSnapshot
@@ -261,27 +375,71 @@ export class TaskVizStore {
             workspaceRoot: resolvedRoot,
             autoOpenOnReview: this.config.autoOpenOnReview,
           }
+          const budget = createPatchBudget(this.config.maxPatchBytes)
+          for (const entry of rec.snapshot.files.entries) {
+            const limited = budget(entry.patch)
+            if (limited.truncated) Object.assign(entry, limited)
+          }
           rec.stepsTurnEnded =
             rec.snapshot.focus.source === 'idle' &&
             (rec.snapshot.steps.length > 0 || rec.snapshot.stepsAuthority !== 'none')
           rec.stepsTurnId = rec.snapshot.focus.turnId
           rec.terminals.clear()
           for (const t of rec.snapshot.terminals ?? []) {
-            const lineBytes = t.lines.map((l) => Buffer.byteLength(l, 'utf8'))
-            rec.terminals.set(t.terminalId, {
+            const tail = t.lines.length
+              ? trimCommandStream(t.lines.join('\n') + '\n', this.config.terminalMaxLines, this.config.terminalMaxBytes)
+              : { lines: [], truncatedLines: 0 }
+            const lineBytes = tail.lines.map((l) => Buffer.byteLength(l, 'utf8'))
+            const restored: RingTerminalState = {
               ...t,
+              lines: tail.lines,
+              truncatedLines: t.truncatedLines + tail.truncatedLines,
               lineBytes,
               totalBytes: lineBytes.reduce((a, b) => a + b, 0),
-              entries: Array.isArray(t.entries) ? structuredClone(t.entries) : [],
+              entries: Array.isArray(t.entries) ? t.entries.map(e => boundedEntry(e, this.config)) : [],
               truncatedEntries: typeof t.truncatedEntries === 'number' ? t.truncatedEntries : 0,
-            })
+            }
+            pruneHistory(restored, this.config)
+            if (restored.command) restored.command = Buffer.from(restored.command.slice(0, 16_384)).toString()
+            rec.terminals.set(t.terminalId, restored)
           }
+          rec.snapshot.terminals = []
+          this.pruneTerminals(rec)
         }
       }
     } catch {
       // Snapshot file absent or unreadable; keep fresh in-memory state.
     }
-    return this.cloneSnapshot(rec)
+  }
+
+  private pruneTerminals(rec: SessionRecord, keepId?: string): string[] {
+    const removed: string[] = []
+    if (rec.terminals.size > MAX_TERMINALS) {
+      const idle = [...rec.terminals.values()]
+        .filter(t => t.status === 'exited' && t.terminalId !== keepId)
+        .sort((a, b) => a.updatedAt - b.updatedAt)
+      for (const t of idle) {
+        if (rec.terminals.size <= MAX_TERMINALS) break
+        rec.terminals.delete(t.terminalId)
+        removed.push(t.terminalId)
+      }
+    }
+    return removed
+  }
+
+  getPendingReview(sessionId: string): PendingReviewState | null {
+    const review = this.ensureRecord(sessionId).snapshot.pendingReview
+    return review ? { ...review } : null
+  }
+
+  getSubagent(sessionId: string, taskId: string): SubagentNode | undefined {
+    const node = this.ensureRecord(sessionId).snapshot.subagents.find(item => item.taskId === taskId)
+    return node ? { ...node } : undefined
+  }
+
+  getDiffContext(sessionId: string, root?: string) {
+    const { workspaceRoot, files } = this.ensureRecord(sessionId, root).snapshot
+    return { workspaceRoot, mode: files.mode, touchedPaths: new Set(files.touchedPaths) }
   }
 
   getSnapshot(sessionId: string, workspaceRoot = process.cwd()): SessionVizSnapshot {
@@ -311,6 +469,7 @@ export class TaskVizStore {
       set?.delete(listener)
       if (set && set.size === 0) {
         this.listeners.delete(safeId)
+        this.evictIdleSessionsIfNeeded()
       }
     }
   }
@@ -348,7 +507,7 @@ export class TaskVizStore {
     if (rec.persistTimer) clearTimeout(rec.persistTimer)
     rec.persistTimer = setTimeout(() => {
       rec.persistTimer = undefined
-      void this.flushSession(rec.snapshot.sessionId)
+      void this.flushSession(rec.snapshot.sessionId).catch(() => undefined)
     }, this.config.snapshotDebounceMs)
     rec.persistTimer.unref?.()
   }
@@ -358,6 +517,7 @@ export class TaskVizStore {
       ({ lineBytes: _lb, totalBytes: _tb, entries, ...rest }) => ({
         ...rest,
         lines: rest.lines.slice(-100),
+        truncatedLines: rest.truncatedLines + Math.max(0, rest.lines.length - 100),
         entries: entries.map((entry) => {
           const trimPersist = (arr: string[], prevTrunc: number) =>
             arr.length > 120
@@ -396,11 +556,12 @@ export class TaskVizStore {
       await rename(tmp, target)
     })()
     this.pendingFlushes.set(safeId, run)
-    void run.finally(() => {
+    const clearPending = () => {
       if (this.pendingFlushes.get(safeId) === run) {
         this.pendingFlushes.delete(safeId)
       }
-    })
+    }
+    void run.then(clearPending, clearPending)
     return run
   }
 
@@ -647,7 +808,7 @@ export class TaskVizStore {
     return true
   }
 
-  getBaseline(sessionId: string, relPath: string): { text: string; binary: boolean } | null | undefined {
+  getBaseline(sessionId: string, relPath: string): FileBaseline | null | undefined {
     const rec = this.ensureRecord(sessionId)
     return rec.baselines.get(relPath.replaceAll('\\', '/'))
   }
@@ -656,6 +817,12 @@ export class TaskVizStore {
     const rec = this.ensureRecord(sessionId)
     const key = relPath.replaceAll('\\', '/')
     if (!rec.baselines.has(key)) {
+      const size = value ? Buffer.byteLength(value.text) : 0
+      if (rec.baselineBytes + size > MAX_BASELINE_BYTES) {
+        rec.baselines.set(key, { text: '', binary: false, omitted: true })
+        return
+      }
+      rec.baselineBytes += size
       rec.baselines.set(key, value)
     }
   }
@@ -804,24 +971,23 @@ export class TaskVizStore {
       if (input.exitCode !== undefined) term.exitCode = input.exitCode
     }
 
-    const incomingLines = input.chunk === '' ? [] : input.chunk.replace(/\r\n/g, '\n').split('\n')
-    // Drop trailing empty line produced by trailing newline unless chunk was just empty.
-    if (incomingLines.length > 1 && incomingLines[incomingLines.length - 1] === '') {
-      incomingLines.pop()
+    if (term.command && term.command.length > 16_384) {
+      term.command = Buffer.from(term.command.slice(0, 16_384)).toString() + '…'
     }
+    const incoming = trimCommandStream(
+      input.chunk, this.config.terminalMaxLines, this.config.terminalMaxBytes,
+    )
+    term.truncatedLines += incoming.truncatedLines
 
-    const maxLines = this.config.terminalMaxLines
-    const maxBytes = this.config.terminalMaxBytes
-
-    for (const line of incomingLines) {
+    for (const line of incoming.lines) {
       const bytes = Buffer.byteLength(line, 'utf8')
       term.lines.push(line)
       term.lineBytes.push(bytes)
       term.totalBytes += bytes
 
       while (
-        term.lines.length > maxLines ||
-        (term.lines.length > 1 && term.totalBytes > maxBytes)
+        term.lines.length > this.config.terminalMaxLines ||
+        term.totalBytes > this.config.terminalMaxBytes
       ) {
         term.lines.shift()
         const evictedBytes = term.lineBytes.shift() ?? 0
@@ -830,6 +996,8 @@ export class TaskVizStore {
       }
     }
 
+    const history = pruneHistory(term, this.config)
+    const removedTerminalIds = this.pruneTerminals(rec, term.terminalId)
     term.updatedAt = Date.now()
     this.emit(rec, {
       type: 'terminal.appended',
@@ -839,6 +1007,9 @@ export class TaskVizStore {
         ...(term.command ? { command: term.command } : {}),
         status: term.status,
         ...(term.exitCode !== undefined ? { exitCode: term.exitCode } : {}),
+        ...history,
+        truncatedEntries: term.truncatedEntries,
+        ...(removedTerminalIds.length ? { removedTerminalIds } : {}),
         lines: [...term.lines],
         truncatedLines: term.truncatedLines,
         updatedAt: term.updatedAt,
@@ -874,11 +1045,7 @@ export class TaskVizStore {
       rec.terminals.set(input.terminalId, term)
     }
 
-    const saved: TerminalCommandEntry = {
-      ...input.entry,
-      stdout: [...input.entry.stdout],
-      stderr: [...input.entry.stderr],
-    }
+    const saved = boundedEntry(input.entry, this.config)
     const idx = term.entries.findIndex((e) => e.id === saved.id)
     if (idx >= 0) {
       term.entries[idx] = saved
@@ -886,10 +1053,8 @@ export class TaskVizStore {
       term.entries.push(saved)
     }
 
-    while (term.entries.length > MAX_TERMINAL_ENTRIES) {
-      term.entries.shift()
-      term.truncatedEntries += 1
-    }
+    const oldLines = term.lines.length
+    const history = pruneHistory(term, this.config, saved.id)
 
     if (input.title) term.title = input.title
     term.command = saved.command
@@ -908,6 +1073,9 @@ export class TaskVizStore {
         status: term.status,
         ...(term.exitCode !== undefined ? { exitCode: term.exitCode } : {}),
         entry: saved,
+        ...(oldLines !== term.lines.length ? { lines: [...term.lines], truncatedLines: term.truncatedLines } : {}),
+        ...history,
+        removedTerminalIds: this.pruneTerminals(rec, term.terminalId),
         truncatedEntries: term.truncatedEntries,
         updatedAt: term.updatedAt,
       },
@@ -926,6 +1094,7 @@ export class TaskVizStore {
       flushes.push(this.flushSession(rec.snapshot.sessionId).catch(() => undefined))
     }
     await Promise.all([...flushes, ...this.pendingFlushes.values()])
+    this.sessions.clear()
     this.listeners.clear()
     this.globalListeners.clear()
   }

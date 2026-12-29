@@ -313,6 +313,7 @@ const CommandCard = memo(function CommandCard({
     return parts.join('\n')
   }, [expanded, entry.stdout, entry.stderr, hasStdout, hasStderr])
   const totalLines = entry.stdout.length + entry.stderr.length
+  const expired = !totalLines && (entry.truncatedStdoutLines > 0 || entry.truncatedStderrLines > 0)
   const showErrorBanner =
     Boolean(entry.error) && !entry.stderr.some((l) => l.includes(entry.error!))
 
@@ -474,12 +475,14 @@ const CommandCard = memo(function CommandCard({
                   ? `${totalLines} 行输出`
                   : entry.status === 'running'
                     ? '等待输出…'
-                    : '无输出'}
+                    : expired ? '输出已清理' : '无输出'}
               </span>
             </div>
 
             <div style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', flexShrink: 0 }}>
-              <CopyButton label="复制命令" text={entry.command} />
+              {entry.commandTruncated
+                ? <span>命令过长，已截断</span>
+                : <CopyButton label="复制命令" text={entry.command} />}
               {combinedOutput && <CopyButton label="复制输出" text={combinedOutput} />}
             </div>
           </div>
@@ -592,7 +595,7 @@ const CommandCard = memo(function CommandCard({
 
           {!hasStdout && !hasStderr && !showErrorBanner && (
             <div style={{ fontSize: '11px', color: theme.textSecondary, fontStyle: 'italic' }}>
-              {entry.status === 'running' ? '命令执行中，结束后将显示输出…' : '该命令无标准输出。'}
+              {entry.status === 'running' ? '命令执行中，结束后将显示输出…' : expired ? '已达到终端输出容量上限，历史输出已清理。' : '该命令无标准输出。'}
             </div>
           )}
         </div>
@@ -1002,7 +1005,7 @@ export const TerminalsTab = memo(function TerminalsTab({
 
       {(active.truncatedEntries ?? 0) > 0 && (
         <div style={{ fontSize: '11px', color: theme.textSecondary, textAlign: 'center', padding: '4px 0' }}>
-          已折叠早先 {active.truncatedEntries} 条历史命令（单终端最多保留 80 条）
+          已清理 {active.truncatedEntries} 条历史命令（达到条数或输出容量上限）
         </div>
       )}
     </div>

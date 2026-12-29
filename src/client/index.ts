@@ -151,10 +151,14 @@ export function apply(ctx: DshClientContext): void {
     )
 
     let activeReviewId: string | undefined
+    let watchedSession: string | undefined
     let currentSub: { dispose(): void } | undefined
     let offMounted: (() => void) | undefined
 
     const watchSession = (sid: string | undefined): void => {
+      if (sid === watchedSession) return
+      watchedSession = sid
+      activeReviewId = undefined
       currentSub?.dispose()
       currentSub = undefined
       if (!sid) return

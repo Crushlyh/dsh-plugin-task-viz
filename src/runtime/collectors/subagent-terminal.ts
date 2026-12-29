@@ -400,7 +400,7 @@ export function installLifecycleCollectors(
         if (toolName && !VIZ_SELF_TOOLS.has(toolName)) {
           const sessionId = resolveSessionId(exec)
           const workspaceRoot = await resolveSessionCwd(ctx, sessionId, exec)
-          await store.hydrate(sessionId, workspaceRoot)
+          await store.ensureHydrated(sessionId, workspaceRoot)
           store.recordToolStart(
             sessionId,
             deriveFallbackFocus(toolName, exec.arguments),
@@ -442,14 +442,14 @@ export function installLifecycleCollectors(
               truncatedStderrLines: 0,
               startedAt,
             }
-            inflightByCallId.set(entryId, { sessionId, terminalId, toolName, entry })
+            const saved = store.upsertTerminalCommand(sessionId, { terminalId, title: toolName, entry })
+            inflightByCallId.set(entryId, { sessionId, terminalId, toolName, entry: saved })
             if (!callId) {
               const qKey = `${sessionId}:${toolName}`
               const q = inflightFallbackQueues.get(qKey) ?? []
               q.push(entryId)
               inflightFallbackQueues.set(qKey, q)
             }
-            store.upsertTerminalCommand(sessionId, { terminalId, title: toolName, entry })
           }
         }
       } catch {
@@ -517,6 +517,7 @@ export function installLifecycleCollectors(
               ...(description ? { description } : {}),
               command,
               ...(cwd ? { cwd } : {}),
+              ...(inflight?.entry.commandTruncated ? { commandTruncated: true } : {}),
               status: outcome.status,
               ...(outcome.exitCode !== undefined ? { exitCode: outcome.exitCode } : {}),
               ...(outcome.signal !== undefined ? { signal: outcome.signal } : {}),
@@ -557,6 +558,7 @@ export function installLifecycleCollectors(
 
       if (type === 'turn/end') {
         abortInflightShells(sessionId)
+        pendingSubagents.delete(sessionId)
         store.markTurnIdle(sessionId)
         return
       }
@@ -624,7 +626,7 @@ export function installLifecycleCollectors(
 
       const status = mapStopReasonToStatus(info['stopReason'])
       const preview = extractAssistantPreview(info['lastAssistantMessage'])
-      const existing = store.getSnapshot(parentSessionId).subagents.find((s) => s.taskId === taskId)
+      const existing = store.getSubagent(parentSessionId, taskId)
       const providerRole =
         typeof info['provider'] === 'string' && info['provider'].trim() ? info['provider'].trim() : ''
       const role = existing?.role || providerRole || 'Subagent'
@@ -648,6 +650,7 @@ export function installLifecycleCollectors(
     const offTurnStopping = ctx.on('agent/turn-stopping', (payload: unknown) => {
       const sessionId = resolveSessionId(payload)
       abortInflightShells(sessionId)
+      pendingSubagents.delete(sessionId)
       store.markTurnIdle(sessionId)
     })
 

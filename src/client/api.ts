@@ -1,3 +1,4 @@
+import { MAX_TERMINAL_ENTRIES, withoutOutput } from '../shared/terminal.js'
 import type {
   ArtifactMeta,
   FilesSnapshot,
@@ -50,11 +51,13 @@ export function hostWebSocketUrl(path: string, baseUrl: string = hostTransportBa
 export async function callTaskVizApi<T>(
   method: string,
   body: Record<string, unknown>,
+  signal?: AbortSignal,
 ): Promise<T> {
   let res: Response
   try {
     res = await fetch(hostRouteUrl(`task-viz/api/${method}`).href, {
       method: 'POST',
+      signal,
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(body),
     })
@@ -106,31 +109,39 @@ export function applyDeltaToSnapshot(
     case 'review.changed':
       return { ...base, pendingReview: event.payload }
     case 'terminal.appended': {
-      const idx = prev.terminals.findIndex((t) => t.terminalId === event.payload.terminalId)
-      const next = [...prev.terminals]
+      const { removedTerminalIds, removedEntryIds, clearedOutputIds, ...term } = event.payload
+      const next = prev.terminals.filter(t => !removedTerminalIds?.includes(t.terminalId))
+      const idx = next.findIndex(t => t.terminalId === term.terminalId)
       if (idx >= 0) {
         const existing = next[idx]!
         next[idx] = {
           ...existing,
-          ...event.payload,
+          ...term,
+          ...((removedEntryIds || clearedOutputIds) && existing.entries
+            ? { entries: existing.entries
+                .filter(e => !removedEntryIds?.includes(e.id))
+                .map(e => clearedOutputIds?.includes(e.id) ? withoutOutput(e) : e) }
+            : {}),
         }
       } else {
-        next.push(event.payload)
+        next.push(term)
       }
       return { ...base, terminals: next }
     }
     case 'terminal.command.upserted': {
-      const { terminalId, title, command, status, exitCode, entry, truncatedEntries, updatedAt } =
-        event.payload
-      const idx = prev.terminals.findIndex((t) => t.terminalId === terminalId)
-      const next = [...prev.terminals]
+      const { terminalId, title, command, status, exitCode, entry, truncatedEntries, updatedAt,
+        removedTerminalIds, removedEntryIds, clearedOutputIds, lines, truncatedLines } = event.payload
+      const next = prev.terminals.filter(t => !removedTerminalIds?.includes(t.terminalId))
+      const idx = next.findIndex(t => t.terminalId === terminalId)
       if (idx >= 0) {
         const existing = next[idx]!
-        const prevEntries = existing.entries ? [...existing.entries] : []
+        const prevEntries = (existing.entries ?? [])
+          .filter(e => !removedEntryIds?.includes(e.id))
+          .map(e => clearedOutputIds?.includes(e.id) ? withoutOutput(e) : e)
         const eIdx = prevEntries.findIndex((e) => e.id === entry.id)
         if (eIdx >= 0) prevEntries[eIdx] = entry
         else prevEntries.push(entry)
-        while (prevEntries.length > 80) {
+        while (prevEntries.length > MAX_TERMINAL_ENTRIES) {
           prevEntries.shift()
         }
         next[idx] = {
@@ -139,6 +150,7 @@ export function applyDeltaToSnapshot(
           ...(command !== undefined ? { command } : {}),
           status,
           ...(exitCode !== undefined ? { exitCode } : {}),
+          ...(lines ? { lines, truncatedLines: truncatedLines ?? 0 } : {}),
           entries: prevEntries,
           truncatedEntries,
           updatedAt,
@@ -170,7 +182,7 @@ export interface SessionVizSubscription {
 
 interface SessionVizCallbacks {
   onSnapshot: (snapshot: SessionVizSnapshot) => void
-  onDelta: (event: VizDeltaEvent) => void
+  onDelta: (event: VizDeltaEvent, latest: SessionVizSnapshot | null) => void
   onConnectionChange?: (connected: boolean) => void
 }
 
@@ -180,6 +192,8 @@ interface SharedSessionChannel {
   connected: boolean
   ws?: WebSocket
   retryTimer?: ReturnType<typeof setTimeout>
+  initialTimer?: ReturnType<typeof setTimeout>
+  request?: AbortController
   backoffMs: number
   lastSeq: number
   resyncing: boolean
@@ -207,6 +221,8 @@ function createSharedChannel(sessionId: string): SharedSessionChannel {
   }
 
   const notifySnapshot = (snap: SessionVizSnapshot): void => {
+    clearTimeout(channel.initialTimer)
+    channel.initialTimer = undefined
     channel.latestSnapshot = snap
     channel.lastSeq = snap.seq
     for (const cb of channel.subscribers) {
@@ -220,21 +236,23 @@ function createSharedChannel(sessionId: string): SharedSessionChannel {
       channel.latestSnapshot = applyDeltaToSnapshot(channel.latestSnapshot, event)
     }
     for (const cb of channel.subscribers) {
-      cb.onDelta(event)
+      cb.onDelta(event, channel.latestSnapshot)
     }
   }
 
   const resync = async (): Promise<void> => {
     if (channel.resyncing || channel.disposed) return
     channel.resyncing = true
+    channel.request = new AbortController()
     try {
-      const snap = await callTaskVizApi<SessionVizSnapshot>('snapshot', { sessionId })
-      if (!channel.disposed) {
+      const snap = await callTaskVizApi<SessionVizSnapshot>('snapshot', { sessionId }, channel.request.signal)
+      if (!channel.disposed && snap.seq >= channel.lastSeq) {
         notifySnapshot(snap)
       }
     } catch {
       // Ignore transient resync failure; WS reconnect will retry.
     } finally {
+      channel.request = undefined
       channel.resyncing = false
     }
   }
@@ -286,7 +304,8 @@ function createSharedChannel(sessionId: string): SharedSessionChannel {
         if (frame.type === 'snapshot') {
           notifySnapshot(frame.snapshot)
         } else if (frame.type === 'delta') {
-          if (channel.lastSeq >= 0 && frame.event.seq !== channel.lastSeq + 1) {
+          if (frame.event.seq <= channel.lastSeq) return
+          if (!channel.latestSnapshot || frame.event.seq !== channel.lastSeq + 1) {
             void resync()
             return
           }
@@ -310,7 +329,8 @@ function createSharedChannel(sessionId: string): SharedSessionChannel {
     }
   }
 
-  void resync()
+  // The socket opens with a full snapshot. Fetch only for slow/offline sockets or gaps.
+  channel.initialTimer = setTimeout(() => void resync(), 1000)
   connect()
 
   return channel
@@ -342,6 +362,9 @@ export function subscribeSessionViz(
       active.subscribers.delete(callbacks)
       if (active.subscribers.size === 0) {
         active.disposed = true
+        clearTimeout(active.initialTimer)
+        active.request?.abort()
+        active.latestSnapshot = null
         if (active.retryTimer) {
           clearTimeout(active.retryTimer)
           active.retryTimer = undefined

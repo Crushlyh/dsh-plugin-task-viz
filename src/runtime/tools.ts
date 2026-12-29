@@ -104,7 +104,7 @@ export function registerTaskVizTools(deps: {
           if (!text) throw new Error('update_focus requires a non-empty `focus` string')
           const sessionId = resolveSessionId(exec)
           const workspaceRoot = await resolveSessionCwd(ctx, sessionId, exec)
-          await store.hydrate(sessionId, workspaceRoot)
+          await store.ensureHydrated(sessionId, workspaceRoot)
           store.setFocusExplicit(sessionId, text, exec?.turnId, workspaceRoot)
           return { ok: true, focus: text }
         },
@@ -173,7 +173,7 @@ export function registerTaskVizTools(deps: {
 
           const sessionId = resolveSessionId(exec)
           const workspaceRoot = await resolveSessionCwd(ctx, sessionId, exec)
-          await store.hydrate(sessionId, workspaceRoot)
+          await store.ensureHydrated(sessionId, workspaceRoot)
           store.setSteps(sessionId, normalized, 'update_steps', workspaceRoot, exec?.turnId)
           return { ok: true, count: normalized.length }
         },
@@ -259,7 +259,7 @@ export function registerTaskVizTools(deps: {
 
           const sessionId = resolveSessionId(exec)
           const workspaceRoot = await resolveSessionCwd(ctx, sessionId, exec)
-          await store.hydrate(sessionId, workspaceRoot)
+          await store.ensureHydrated(sessionId, workspaceRoot)
 
           const meta = await store.writeArtifactFile(sessionId, {
             ...args,

@@ -296,6 +296,7 @@ test('write_artifact path traversal safety, review gate blocking, and headless p
   // 2. Interactive UI review blocking & HTTP route resolution
   const hostUi = createMockHost({ withWebServer: true, admitAll: true })
   createTaskVizApply({ defineTool })(hostUi.ctx, { baseDir })
+  assert.deepEqual([...hostUi.routes, ...hostUi.upgrades].map(r => r.auth), ['required', 'required', 'required'])
   const writeArtUi = hostUi.tools.get('write_artifact')
 
   const pendingPromise = writeArtUi.execute(
@@ -1325,4 +1326,117 @@ test('prompt and update_steps description guide step advancement without PTC pol
 
   await host.disposeAll()
   cleanDir(baseDir)
+})
+
+test('large single-line terminal responses are bounded and UTF-8 safe, including legacy logs', async () => {
+  const baseDir = mkdtempSync(join(tmpdir(), 'tv-bounds-'))
+  const host = createMockHost()
+  createTaskVizApply({ defineTool })(host.ctx, { baseDir, terminalMaxBytes: 17 })
+  const { store } = host.getProvided()
+  try {
+    const exec = { sessionId: 's', name: 'ops_bash', callId: 'a', arguments: { command: 'x'.repeat(100_000) } }
+    await host.emitPreExecute(exec)
+    const text = '前一行\r\n' + '😀'.repeat(100_000) + '末尾\r\n'
+    await host.emitPostExecute(exec, { value: { stdout: { text } } })
+    const entry = store.getSnapshot('s').terminals[0].entries[0]
+    assert.equal(entry.commandTruncated, true)
+    assert.ok(entry.command.length < 17_000)
+    assert.equal(entry.truncatedStdoutLines, 1)
+    assert.deepEqual(entry.stdout, ['…😀😀末尾'])
+    store.appendTerminalOutput('s', { terminalId: 'flat', chunk: text })
+    const flat = store.getSnapshot('s').terminals[1]
+    assert.equal(flat.truncatedLines, 1)
+    assert.deepEqual(flat.lines, entry.stdout)
+  } finally {
+    await host.disposeAll()
+    cleanDir(baseDir)
+  }
+})
+
+test('terminal budgets apply across cards and hydration without losing command metadata', async () => {
+  const baseDir = mkdtempSync(join(tmpdir(), 'tv-history-'))
+  const config = normalizeConfig({ baseDir, terminalMaxLines: 4, terminalMaxBytes: 16 })
+  const store = new TaskVizStore(config)
+  const restored = new TaskVizStore({ ...config, terminalMaxLines: 1 })
+  try {
+    const events = []
+    store.subscribe('s', e => events.push(e))
+    for (let i = 0; i < 85; i++) {
+      store.upsertTerminalCommand('s', {
+        terminalId: 'shell',
+        entry: {
+          id: String(i), terminalId: 'shell', command: 'build', toolName: 'bash',
+          startedAt: i, status: 'completed', exitCode: 0, stdout: ['line', 'next'],
+          stderr: [], truncatedStdoutLines: 0, truncatedStderrLines: 0,
+        },
+      })
+    }
+    const term = store.getSnapshot('s').terminals[0]
+    assert.equal(term.entries.length, 80)
+    assert.equal(term.truncatedEntries, 5)
+    assert.equal(term.entries[0].exitCode, 0)
+    assert.equal(term.entries[0].truncatedStdoutLines, 2)
+    assert.equal(term.entries.flatMap(e => e.stdout).join('').length, 16)
+    assert.deepEqual(events.at(-1).payload.clearedOutputIds, ['82'])
+    assert.deepEqual(events.at(-1).payload.removedEntryIds, ['4'])
+    await store.flushSession('s')
+    const [snap, concurrent] = await Promise.all([restored.hydrate('s'), restored.hydrate('s')])
+    assert.deepEqual(snap, concurrent)
+    assert.deepEqual(snap.terminals[0].entries.flatMap(e => e.stdout), ['next'])
+    snap.terminals.length = 0
+    assert.equal(restored.getSnapshot('s').terminals.length, 1)
+  } finally {
+    await store.dispose()
+    await restored.dispose()
+    cleanDir(baseDir)
+  }
+})
+
+test('terminal churn reclaims idle terminals and preserves running jobs', async () => {
+  const baseDir = mkdtempSync(join(tmpdir(), 'tv-churn-'))
+  const store = new TaskVizStore(normalizeConfig({ baseDir }))
+  try {
+    store.appendTerminalOutput('s', { terminalId: 'live', chunk: 'running' })
+    for (let i = 0; i < 60; i++) {
+      store.appendTerminalOutput('s', { terminalId: String(i), chunk: 'done', status: 'exited' })
+    }
+    const { terminals } = store.getSnapshot('s')
+    assert.equal(terminals.length, 8)
+    assert.equal(terminals[0].terminalId, 'live')
+    assert.equal(terminals.at(-1).terminalId, '59')
+  } finally {
+    await store.dispose()
+    cleanDir(baseDir)
+  }
+})
+
+test('many file previews and non-Git baselines stay within session budgets', async () => {
+  const baseDir = mkdtempSync(join(tmpdir(), 'tv-many-files-'))
+  const host = createMockHost()
+  createTaskVizApply({ defineTool })(host.ctx, { baseDir })
+  const { store, diffEngine } = host.getProvided()
+  try {
+    for (let i = 0; i < 14; i++) {
+      const name = 'file-' + i + '.txt'
+      store.addTouchedPath('s', name, baseDir)
+      writeFileSync(join(baseDir, name), '中'.repeat(68_000))
+    }
+    const files = await diffEngine.refreshDiff('s', baseDir)
+    assert.equal(files.length, 14)
+    assert.ok(files.every(f => f.additions === 1 && !f.patch.includes('�')))
+    assert.ok(files.some(f => f.truncated))
+    assert.ok(files.reduce((n, f) => n + Buffer.byteLength(f.patch), 0) < 2 * 1024 * 1024 + 1024)
+    for (let i = 0; i < 9; i++) {
+      const name = 'file-' + i + '.txt'
+      store.setBaselineOnce('s', name, { text: 'x'.repeat(512 * 1024), binary: false })
+    }
+    assert.equal(store.getBaseline('s', 'file-8.txt').omitted, true)
+    const limited = await diffEngine.refreshDiff('s', baseDir)
+    const skipped = limited.find(f => f.path === 'file-8.txt')
+    assert.equal(skipped.truncated, true)
+    assert.match(skipped.patch, /baseline memory limit/)
+  } finally {
+    await host.disposeAll()
+    cleanDir(baseDir)
+  }
 })

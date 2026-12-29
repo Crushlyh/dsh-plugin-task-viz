@@ -59,7 +59,7 @@ export function registerTaskVizRoutes(deps: {
   // 1. JSON API routes: POST /task-viz/api/<method>
   disposers.push(
     webServer.register({
-      auth: 'anonymous',
+      auth: 'required',
       kind: 'prefix',
       path: '/task-viz/api',
       handler: async (req, res) => {
@@ -97,7 +97,7 @@ export function registerTaskVizRoutes(deps: {
               writeJson(res, 400, { ok: false, error: { code: 'bad-request', message: 'artifactId is required' } })
               return
             }
-            await store.hydrate(sessionId)
+            await store.ensureHydrated(sessionId)
             const data = await store.readArtifactFile(sessionId, artifactId)
             if (!data) {
               writeJson(res, 404, { ok: false, error: { code: 'not-found', message: 'artifact not found' } })
@@ -115,7 +115,7 @@ export function registerTaskVizRoutes(deps: {
               writeJson(res, 400, { ok: false, error: { code: 'bad-request', message: 'reviewId is required' } })
               return
             }
-            await store.hydrate(sessionId)
+            await store.ensureHydrated(sessionId)
             const outcome = gate.resolveReview(sessionId, reviewId, approved, feedback, 'ui')
             if (!outcome.ok) {
               writeJson(res, 404, { ok: false, error: { code: 'not-found', message: 'pending review not found' } })
@@ -128,7 +128,7 @@ export function registerTaskVizRoutes(deps: {
           if (method === 'files.mode') {
             const mode = body['mode'] === 'workspace' ? 'workspace' : 'session'
             const workspaceRoot = await resolveSessionCwd(ctx, sessionId)
-            await store.hydrate(sessionId, workspaceRoot)
+            await store.ensureHydrated(sessionId, workspaceRoot)
             store.setFilesMode(sessionId, mode)
             const entries = await diffEngine.refreshDiff(sessionId, workspaceRoot)
             writeJson(res, 200, { ok: true, result: { mode, entries } })
@@ -137,7 +137,7 @@ export function registerTaskVizRoutes(deps: {
 
           if (method === 'files.refresh') {
             const workspaceRoot = await resolveSessionCwd(ctx, sessionId)
-            await store.hydrate(sessionId, workspaceRoot)
+            await store.ensureHydrated(sessionId, workspaceRoot)
             const entries = await diffEngine.refreshDiff(sessionId, workspaceRoot)
             writeJson(res, 200, { ok: true, result: { entries } })
             return
@@ -158,7 +158,7 @@ export function registerTaskVizRoutes(deps: {
   // 2. Sandboxed HTML Artifact route: GET /task-viz/artifact-html?sessionId=...&artifactId=...
   disposers.push(
     webServer.register({
-      auth: 'anonymous',
+      auth: 'required',
       kind: 'exact',
       path: '/task-viz/artifact-html',
       handler: async (req, res) => {
@@ -181,7 +181,7 @@ export function registerTaskVizRoutes(deps: {
             res.end('artifactId is required')
             return
           }
-          await store.hydrate(sessionId)
+          await store.ensureHydrated(sessionId)
           const data = await store.readArtifactFile(sessionId, artifactId)
           if (!data || data.meta.kind !== 'html') {
             res.writeHead(404)
@@ -210,7 +210,7 @@ export function registerTaskVizRoutes(deps: {
     const wss = new WebSocketServer({ noServer: true })
     disposers.push(
       webServer.registerUpgrade({
-        auth: 'anonymous',
+        auth: 'required',
         path: '/task-viz/ws',
         handler: (req, socket, head) => {
           if (!fence(req)) {
@@ -254,14 +254,18 @@ async function attachVizSocket(
     const workspaceRoot = await resolveSessionCwd(ctx, sessionId)
     const snapshot = await store.hydrate(sessionId, workspaceRoot)
 
-    if (ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ type: 'snapshot', snapshot }))
-    }
+    // The connection may already have closed while resolving the session.
+    if (ws.readyState !== WebSocket.OPEN) return
+    ws.send(JSON.stringify({ type: 'snapshot', snapshot }))
 
     const unsubscribe = store.subscribe(sessionId, (event: VizDeltaEvent) => {
-      if (ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: 'delta', event }))
+      if (ws.readyState !== WebSocket.OPEN) return
+      // A stalled peer can reconnect for a snapshot instead of queuing unbounded deltas.
+      if (ws.bufferedAmount > 8 * 1024 * 1024) {
+        ws.terminate()
+        return
       }
+      ws.send(JSON.stringify({ type: 'delta', event }))
     })
 
     ws.on('close', unsubscribe)

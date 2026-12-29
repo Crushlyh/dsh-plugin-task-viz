@@ -102,10 +102,10 @@
 
 ```bash
 # Desktop 配置
-dsh plugin --profile desktop add https://github.com/Crushlyh/dsh-plugin-task-viz/releases/download/v0.1.2/dsh-plugin-task-viz-0.1.2.tgz
+dsh plugin --profile desktop add https://github.com/Crushlyh/dsh-plugin-task-viz/releases/download/v0.1.4/dsh-plugin-task-viz-0.1.4.tgz
 
 # Web 配置
-dsh plugin --profile web add https://github.com/Crushlyh/dsh-plugin-task-viz/releases/download/v0.1.2/dsh-plugin-task-viz-0.1.2.tgz
+dsh plugin --profile web add https://github.com/Crushlyh/dsh-plugin-task-viz/releases/download/v0.1.4/dsh-plugin-task-viz-0.1.4.tgz
 ```
 
 ### 方式二：直接从 GitHub 安装
@@ -139,7 +139,7 @@ dsh plugin --profile desktop add .
 | `baseDir` | `~/.dsh` | `task-viz/` 快照与 `artifacts/` 存储根目录 |
 | `maxSteps` | `12` | `update_steps` 允许的最大步骤数 |
 | `diffDebounceMs` | `300` | 文件变更 Diff 刷新的防抖窗口（ms） |
-| `snapshotDebounceMs` | `250` | JSON 快照原子落盘的防抖窗口（ms） |
+| `snapshotDebounceMs` | `600` | JSON 快照原子落盘的防抖窗口（ms） |
 | `maxPatchBytes` | `204800` | 单文件内联 Diff Patch 截断上限（字节） |
 | `maxSnapshotBytes` | `524288` | 写前快照对比允许的最大单文件体积（字节） |
 | `terminalMaxLines` | `500` | 单终端环形缓冲区最大保留行数 |
@@ -148,6 +148,12 @@ dsh plugin --profile desktop add .
 | `autoOpenOnReview` | `true` | 触发审阅门禁时是否自动打开右侧 Artifacts 面板 |
 | `enablePromptHook` | `true` | 是否向系统提示词注入简洁的任务进度汇报指引 |
 
+### 内存与历史保留
+
+- 每个终端的所有命令共享输出上限，默认保留 500 行、200 KiB。单条命令的标准输出和错误输出各保留最多 200 行、32 KiB。达到上限会清理旧输出，最近 80 张命令卡片仍显示状态和耗时。超长命令只显示前 16,384 个 UTF-16 代码单元，并禁用复制命令。
+- 每个会话通常保留 8 个终端，运行中的终端受保护。文件预览正文共用 2 MiB，非 Git 写前基线共用 4 MiB。超限时文件列表会提示预览受限。限制只影响插件记录，不改变命令执行结果和工作区文件。
+- [稳定版路线图](ROADMAP.md) 包含压力测试与真实宿主验收项。
+
 ## 开发与校验
 
 ```bash
@@ -155,6 +161,7 @@ npm install
 npm run typecheck
 npm run build
 npm test
+npm run test:memory
 ```
 
 ## 开源协议

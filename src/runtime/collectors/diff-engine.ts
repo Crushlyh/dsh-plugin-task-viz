@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process'
 import { readFile, stat } from 'node:fs/promises'
 import { isAbsolute, relative, resolve } from 'node:path'
 import { promisify } from 'node:util'
+import { createPatchBudget } from '../diff-budget.js'
 import type { FileDiffEntry, FileDiffStatus, ResolvedTaskVizConfig } from '../../shared/types.js'
 import type { TaskVizStore } from '../store.js'
 
@@ -49,16 +50,18 @@ export function createUnifiedDiff(
 
   const m = oldLines.length
   const n = newLines.length
-  const dp: Uint32Array[] = Array.from({ length: m + 1 }, () => new Uint32Array(n + 1))
+  // One allocation, even when deleting a file with thousands of short lines.
+  const width = n + 1
+  const dp = new Uint32Array((m + 1) * width)
 
   for (let i = m - 1; i >= 0; i--) {
-    const row = dp[i]!
-    const nextRow = dp[i + 1]!
+    const row = i * width
+    const nextRow = row + width
     for (let j = n - 1; j >= 0; j--) {
       if (oldLines[i] === newLines[j]) {
-        row[j] = nextRow[j + 1]! + 1
+        dp[row + j] = dp[nextRow + j + 1]! + 1
       } else {
-        row[j] = Math.max(nextRow[j]!, row[j + 1]!)
+        dp[row + j] = Math.max(dp[nextRow + j]!, dp[row + j + 1]!)
       }
     }
   }
@@ -79,7 +82,7 @@ export function createUnifiedDiff(
       hunks.push(` ${oldLines[i]}`)
       i++
       j++
-    } else if (dp[i + 1]![j]! >= dp[i]![j + 1]!) {
+    } else if (dp[(i + 1) * width + j]! >= dp[i * width + j + 1]!) {
       hunks.push(`-${oldLines[i]}`)
       deletions++
       i++
@@ -259,18 +262,6 @@ export class HybridDiffEngine {
     this.timers.set(sessionId, timer)
   }
 
-  private truncatePatch(patch: string): { patch: string; truncated: boolean } {
-    const bytes = Buffer.byteLength(patch, 'utf8')
-    if (bytes <= this.config.maxPatchBytes) {
-      return { patch, truncated: false }
-    }
-    const sliced = Buffer.from(patch, 'utf8').subarray(0, this.config.maxPatchBytes).toString('utf8')
-    return {
-      patch: `${sliced}\n... [diff truncated at ${this.config.maxPatchBytes} bytes]`,
-      truncated: true,
-    }
-  }
-
   async refreshDiff(sessionId: string, workspaceRootOverride?: string): Promise<FileDiffEntry[]> {
     const active = this.inflightRefresh.get(sessionId)
     if (active) {
@@ -305,14 +296,14 @@ export class HybridDiffEngine {
     sessionId: string,
     workspaceRootOverride?: string,
   ): Promise<FileDiffEntry[]> {
-    const snap = this.store.getSnapshot(sessionId, workspaceRootOverride)
+    const snap = this.store.getDiffContext(sessionId, workspaceRootOverride)
     const workspaceRoot = workspaceRootOverride || snap.workspaceRoot
     const isGit = await this.detectGitRepo(workspaceRoot)
     this.store.setWorkspaceGitFlag(sessionId, workspaceRoot, isGit)
 
-    const touchedSet = new Set(snap.files.touchedPaths)
+    const touchedSet = snap.touchedPaths
     const entries = isGit
-      ? await this.computeGitDiff(workspaceRoot, snap.files.mode, touchedSet)
+      ? await this.computeGitDiff(workspaceRoot, snap.mode, touchedSet)
       : await this.computeSnapshotDiff(sessionId, workspaceRoot, touchedSet)
 
     this.store.updateFilesEntries(sessionId, entries)
@@ -404,6 +395,7 @@ export class HybridDiffEngine {
     }
 
     const entries: FileDiffEntry[] = []
+    const truncatePatch = createPatchBudget(this.config.maxPatchBytes)
     for (const [relPath, status] of statusMap) {
       if (status === 'U' || !diffByFile.has(relPath)) {
         // Untracked or unborn HEAD file: read directly from disk
@@ -437,7 +429,7 @@ export class HybridDiffEngine {
             continue
           }
           const diff = createUnifiedDiff(relPath, null, buf.toString('utf8'))
-          const { patch, truncated } = this.truncatePatch(diff.patch)
+          const { patch, truncated } = truncatePatch(diff.patch)
           entries.push({
             path: relPath,
             status,
@@ -456,7 +448,7 @@ export class HybridDiffEngine {
       const rawPatch = diffByFile.get(relPath) ?? ''
       const binary = /^Binary files /m.test(rawPatch)
       const { additions, deletions } = binary ? { additions: 0, deletions: 0 } : countPatchStats(rawPatch)
-      const { patch, truncated } = this.truncatePatch(rawPatch)
+      const { patch, truncated } = truncatePatch(rawPatch)
       entries.push({
         path: relPath,
         status,
@@ -478,6 +470,7 @@ export class HybridDiffEngine {
     touchedSet: Set<string>,
   ): Promise<FileDiffEntry[]> {
     const entries: FileDiffEntry[] = []
+    const truncatePatch = createPatchBudget(this.config.maxPatchBytes)
 
     for (const relPath of touchedSet) {
       const baseline = this.store.getBaseline(sessionId, relPath)
@@ -503,6 +496,18 @@ export class HybridDiffEngine {
         }
       } catch {
         afterText = null
+      }
+
+      if (baseline?.omitted) {
+        entries.push({
+          path: relPath,
+          status: afterText === null && !afterBinary && !afterTooLarge ? 'D' : 'M',
+          additions: 0,
+          deletions: 0,
+          patch: '[Session baseline memory limit reached. Diff unavailable.]',
+          truncated: true, touchedBySession: true,
+        })
+        continue
       }
 
       if (baseline?.binary || afterBinary) {
@@ -538,7 +543,7 @@ export class HybridDiffEngine {
       const status: FileDiffStatus =
         beforeText === null ? 'A' : afterText === null ? 'D' : 'M'
       const diff = createUnifiedDiff(relPath, beforeText, afterText)
-      const { patch, truncated } = this.truncatePatch(diff.patch)
+      const { patch, truncated } = truncatePatch(diff.patch)
 
       entries.push({
         path: relPath,
@@ -560,5 +565,6 @@ export class HybridDiffEngine {
     }
     this.timers.clear()
     this.pendingRefresh.clear()
+    this.gitRepoCache.clear()
   }
 }
