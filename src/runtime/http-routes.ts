@@ -15,7 +15,10 @@ import type { TaskVizStore } from './store.js'
 const MAX_JSON_BODY_BYTES = 1024 * 1024
 
 function writeJson(res: DshHttpResponse, status: number, body: unknown): void {
-  const text = JSON.stringify(body)
+  writeJsonText(res, status, JSON.stringify(body))
+}
+
+function writeJsonText(res: DshHttpResponse, status: number, text: string): void {
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
     'cache-control': 'no-store',
@@ -86,8 +89,8 @@ export function registerTaskVizRoutes(deps: {
 
           if (method === 'snapshot') {
             const workspaceRoot = await resolveSessionCwd(ctx, sessionId)
-            const snapshot = await store.hydrate(sessionId, workspaceRoot)
-            writeJson(res, 200, { ok: true, result: snapshot })
+            await store.ensureHydrated(sessionId, workspaceRoot)
+            writeJsonText(res, 200, store.serializeSnapshot(sessionId, 'http'))
             return
           }
 
@@ -122,6 +125,17 @@ export function registerTaskVizRoutes(deps: {
               return
             }
             writeJson(res, 200, { ok: true, result: outcome })
+            return
+          }
+
+          if (method === 'files.review') {
+            if (req.headers?.['content-type']?.split(';')[0]?.trim() !== 'application/json') {
+              writeJson(res, 415, { ok: false, error: { message: 'JSON required' } })
+              return
+            }
+            await store.ensureHydrated(sessionId)
+            const result = await diffEngine.fileAction(sessionId, body)
+            writeJson(res, 200, { ok: true, result })
             return
           }
 
@@ -252,11 +266,11 @@ async function attachVizSocket(
     const url = new URL(req.url ?? '/', 'http://dsh.internal')
     const sessionId = url.searchParams.get('sessionId') ?? 'default'
     const workspaceRoot = await resolveSessionCwd(ctx, sessionId)
-    const snapshot = await store.hydrate(sessionId, workspaceRoot)
+    await store.ensureHydrated(sessionId, workspaceRoot)
 
     // The connection may already have closed while resolving the session.
     if (ws.readyState !== WebSocket.OPEN) return
-    ws.send(JSON.stringify({ type: 'snapshot', snapshot }))
+    ws.send(store.serializeSnapshot(sessionId, 'ws'))
 
     const unsubscribe = store.subscribe(sessionId, (event: VizDeltaEvent) => {
       if (ws.readyState !== WebSocket.OPEN) return

@@ -3,6 +3,7 @@ import type { FileDiffEntry, FileDiffStatus, FilesSnapshot } from '../../shared/
 import { parseDiffLines } from '../diff-lines.js'
 import { collectFileMatches, filterFiles, includesQuery } from '../search.js'
 import { buttonStyle, theme } from '../theme.js'
+import { FileReview } from './FileReview.js'
 import { HighlightText } from './HighlightText.js'
 
 type FileStatusFilter = 'all' | 'added' | 'modified' | 'deleted'
@@ -218,6 +219,7 @@ const PatchView = memo(function PatchView({
 })
 
 export const FilesTab = memo(function FilesTab({
+  sessionId,
   files,
   isGitRepo,
   searchQuery = '',
@@ -225,6 +227,7 @@ export const FilesTab = memo(function FilesTab({
   onModeChange,
   onRefresh,
 }: {
+  sessionId: string
   files: FilesSnapshot
   isGitRepo: boolean
   searchQuery?: string
@@ -542,6 +545,8 @@ export const FilesTab = memo(function FilesTab({
                   </div>
                 </div>
                 {isOpen && (
+                  <FileReview key={sessionId + ':' + (entry.revision ?? files.updatedAt)}
+                    sessionId={sessionId} entry={entry} searching={!!searchQuery}>
                   <PatchView
                     entry={entry}
                     searchQuery={searchQuery}
@@ -550,6 +555,7 @@ export const FilesTab = memo(function FilesTab({
                     activeGlobalIndex={activeMatch?.globalIndex}
                     activeLineIndexForEntry={activeLineIndexForEntry}
                   />
+                  </FileReview>
                 )}
               </div>
             )

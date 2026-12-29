@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { structuredPatch, formatPatch, FILE_HEADERS_ONLY } from 'diff'
+import { reviewChange } from '../review-files.js'
 import { FileJournal, digest, readLocal } from '../file-journal.js'
 import { execFile } from 'node:child_process'
 import { isAbsolute, relative, resolve } from 'node:path'
@@ -164,9 +165,10 @@ export class HybridDiffEngine {
     await this.journal.update(key, async (record) => {
       const before = await readLocal(workspaceRoot, rel, this.config.maxSnapshotBytes)
       this.store.setBaselineOnce(sessionId, rel, record ? record.before : before)
-      if (!record) return { before }
+      // A failed or interrupted first attempt has no confirmed post-write state.
+      if (!record?.afterHash) return { before }
       // A later manual edit must never be silently absorbed into an undo operation.
-      if (record.afterHash && record.afterHash !== digest(before?.text ?? null)) {
+      if (before?.omitted || before?.binary || record.afterHash !== digest(before?.text ?? null)) {
         return { ...record, conflict: true }
       }
       return undefined
@@ -179,11 +181,14 @@ export class HybridDiffEngine {
     await this.journal.update(this.journal.key(sessionId, root, rel), async record => {
       if (!record) return undefined
       const current = await readLocal(root, rel, this.config.maxSnapshotBytes)
+      const afterHash = digest(current?.text ?? null)
+      if (record.afterHash === afterHash && !current?.binary && !current?.omitted) return undefined
       return {
         before: record.before,
-        conflict: record.conflict || current?.binary || current?.omitted,
+        // Hunk indices may shift on a later write. Never silently undo accepted edits.
+        conflict: record.conflict || current?.binary || current?.omitted || !!record.accepted?.length,
         revision: randomUUID(),
-        afterHash: digest(current?.text ?? null),
+        afterHash,
       }
     })
     this.markFileTouched(sessionId, root, rel)
@@ -417,7 +422,10 @@ export class HybridDiffEngine {
       if (before === after) continue
       const diff = createUnifiedDiff(relPath, before, after)
       const preview = truncatePatch(diff.patch)
+      const conflict = record?.conflict || (record?.afterHash && record.afterHash !== digest(after))
       entries.push({
+        ...(conflict ? { conflict: true } : record?.revision && !preview.truncated && !diff.truncated
+          ? { revision: record.revision, accepted: record.accepted ?? [] } : {}),
         ...common, additions: diff.additions, deletions: diff.deletions, patch: preview.patch,
         ...(preview.truncated || diff.truncated ? { truncated: true } : {}),
       })
@@ -427,6 +435,28 @@ export class HybridDiffEngine {
     }
 
     return entries.sort((a, b) => a.path.localeCompare(b.path))
+  }
+
+  async fileAction(session: string, body: Record<string, unknown>) {
+    const path = body.path
+    const action = body.action
+    const { workspaceRoot: root, mode, touchedPaths } = this.store.getDiffContext(session)
+    if (typeof path !== 'string' || !this.store.hasFileEntry(session, path)) {
+      throw new Error('文件不在当前变更列表中')
+    }
+    if (action === 'read') {
+      const current = await readLocal(root, path, this.config.maxSnapshotBytes)
+      if (!current || current.omitted || current.binary) throw new Error('无法预览此文件')
+      return { text: current.text }
+    }
+    if (mode !== 'session' || !touchedPaths.has(path) || typeof body.revision !== 'string' ||
+        (action !== 'accept' && action !== 'undo') ||
+        (body.hunk !== undefined && typeof body.hunk !== 'number')) throw new Error('无法审阅此变更')
+    await reviewChange(this.journal, this.config.maxSnapshotBytes, {
+      session, root, path, revision: body.revision, action, hunk: body.hunk,
+    })
+    await this.refreshDiff(session, root)
+    return { ok: true }
   }
 
   dispose(): void {

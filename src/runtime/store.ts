@@ -1,3 +1,4 @@
+import { pruneAgents, updateActivity } from '../shared/activity.js'
 import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, realpath, rename, writeFile } from 'node:fs/promises'
 import { basename, isAbsolute, join, relative, resolve } from 'node:path'
@@ -171,6 +172,7 @@ interface SessionRecord {
   terminals: Map<string, RingTerminalState>
   baselines: Map<string, FileBaseline | null>
   baselineBytes: number
+  dirty: boolean
   persistTimer?: ReturnType<typeof setTimeout>
   hydrated: boolean
   hydrating?: Promise<void>
@@ -280,6 +282,7 @@ export class TaskVizStore {
         terminals: new Map(),
         baselines: new Map(),
         baselineBytes: 0,
+        dirty: false,
         hydrated: false,
         lastAccessedAt: now,
         stepsTurnEnded: false,
@@ -328,9 +331,10 @@ export class TaskVizStore {
         clearTimeout(rec.persistTimer)
         rec.persistTimer = undefined
       }
-      const payload = this.buildPersistPayload(rec)
       this.sessions.delete(id)
-      void this.writeSnapshotToDisk(id, payload).catch(() => undefined)
+      if (rec.dirty) {
+        void this.writeSnapshotToDisk(id, this.buildPersistPayload(rec)).catch(() => undefined)
+      }
     }
   }
 
@@ -380,6 +384,7 @@ export class TaskVizStore {
             const limited = budget(entry.patch)
             if (limited.truncated) Object.assign(entry, limited)
           }
+          pruneAgents(rec.snapshot.subagents)
           rec.stepsTurnEnded =
             rec.snapshot.focus.source === 'idle' &&
             (rec.snapshot.steps.length > 0 || rec.snapshot.stepsAuthority !== 'none')
@@ -433,7 +438,9 @@ export class TaskVizStore {
   }
 
   getSubagent(sessionId: string, taskId: string): SubagentNode | undefined {
-    const node = this.ensureRecord(sessionId).snapshot.subagents.find(item => item.taskId === taskId)
+    const node = this.ensureRecord(sessionId).snapshot.subagents.find(
+      item => item.taskId === taskId && item.parentSessionId === sessionId,
+    )
     return node ? { ...node } : undefined
   }
 
@@ -444,17 +451,22 @@ export class TaskVizStore {
 
   getSnapshot(sessionId: string, workspaceRoot = process.cwd()): SessionVizSnapshot {
     const rec = this.ensureRecord(sessionId, workspaceRoot)
-    return this.cloneSnapshot(rec)
+    return structuredClone(this.snapshotView(rec))
   }
 
-  private cloneSnapshot(rec: SessionRecord): SessionVizSnapshot {
-    return structuredClone({
+  serializeSnapshot(sessionId: string, transport: 'http' | 'ws'): string {
+    const snapshot = this.snapshotView(this.ensureRecord(sessionId))
+    return JSON.stringify(transport === 'ws' ? { type: 'snapshot', snapshot } : { ok: true, result: snapshot })
+  }
+
+  private snapshotView(rec: SessionRecord): SessionVizSnapshot {
+    return {
       ...rec.snapshot,
       autoOpenOnReview: this.config.autoOpenOnReview,
       terminals: [...rec.terminals.values()].map(
         ({ lineBytes: _lb, totalBytes: _tb, ...rest }): TerminalSnapshot => rest,
       ),
-    })
+    }
   }
 
   subscribe(sessionId: string, listener: DeltaListener): () => void {
@@ -488,9 +500,11 @@ export class TaskVizStore {
     rec.lastAccessedAt = now
     const full = {
       ...event,
+      at: now,
       sessionId: rec.snapshot.sessionId,
       seq,
     } as VizDeltaEvent
+    rec.snapshot.activity = updateActivity(rec.snapshot.activity, full, now)
 
     this.schedulePersist(rec)
 
@@ -503,6 +517,7 @@ export class TaskVizStore {
   }
 
   private schedulePersist(rec: SessionRecord): void {
+    rec.dirty = true
     if (this.disposed) return
     if (rec.persistTimer) clearTimeout(rec.persistTimer)
     rec.persistTimer = setTimeout(() => {
@@ -574,13 +589,22 @@ export class TaskVizStore {
       return
     }
     const payload = this.buildPersistPayload(rec)
-    await this.writeSnapshotToDisk(safeId, payload)
+    rec.dirty = false
+    try {
+      await this.writeSnapshotToDisk(safeId, payload)
+    } catch (error) {
+      rec.dirty = true
+      throw error
+    }
   }
 
   setWorkspaceGitFlag(sessionId: string, workspaceRoot: string, isGitRepo: boolean): void {
     const rec = this.ensureRecord(sessionId, workspaceRoot)
     rec.snapshot.workspaceRoot = workspaceRoot
+    if (rec.snapshot.isGitRepo === isGitRepo) return
     rec.snapshot.isGitRepo = isGitRepo
+    rec.snapshot.files.isGitRepo = isGitRepo
+    this.emit(rec, { type: 'files.updated', payload: structuredClone(rec.snapshot.files) })
   }
 
   private resetStaleStepsForNewTurn(rec: SessionRecord, incomingTurnId?: string): void {
@@ -729,9 +753,11 @@ export class TaskVizStore {
     return true
   }
 
-  upsertSubagent(sessionId: string, node: SubagentNode): void {
+  upsertSubagent(sessionId: string, node: SubagentNode, seen = new Set<string>()): void {
+    if (seen.has(sessionId)) return
+    seen.add(sessionId)
     const rec = this.ensureRecord(sessionId)
-    const idx = rec.snapshot.subagents.findIndex((s) => s.taskId === node.taskId)
+    const idx = rec.snapshot.subagents.findIndex((s) => s.taskId === node.taskId && s.parentSessionId === node.parentSessionId)
     const existing = idx >= 0 ? rec.snapshot.subagents[idx] : undefined
     let saved: SubagentNode
     if (existing) {
@@ -754,7 +780,18 @@ export class TaskVizStore {
       saved = { ...node }
       rec.snapshot.subagents.push(saved)
     }
+    pruneAgents(rec.snapshot.subagents)
     this.emit(rec, { type: 'subagent.upserted', payload: { ...saved } })
+    // Surface descendants in the root view even when the host emits only direct-parent events.
+    for (const [id, parent] of this.sessions) {
+      if (parent.snapshot.subagents.some(s => s.childSessionId === sessionId)) {
+        this.upsertSubagent(id, saved, seen)
+      }
+    }
+  }
+
+  hasFileEntry(sessionId: string, path: string): boolean {
+    return this.ensureRecord(sessionId).snapshot.files.entries.some(e => e.path === path)
   }
 
   getFilesState(sessionId: string): FilesSnapshot {
@@ -767,6 +804,10 @@ export class TaskVizStore {
     const normalized = relPath.replaceAll('\\', '/')
     if (!rec.snapshot.files.touchedPaths.includes(normalized)) {
       rec.snapshot.files.touchedPaths.push(normalized)
+      for (const [id, parent] of this.sessions) {
+        const node = parent.snapshot.subagents.find(s => s.childSessionId === sessionId && s.parentSessionId === id)
+        if (node) this.upsertSubagent(id, { ...node, files: rec.snapshot.files.touchedPaths.slice(-20) })
+      }
       this.schedulePersist(rec)
     }
   }
@@ -795,6 +836,7 @@ export class TaskVizStore {
           a.patch !== b.patch ||
           a.truncated !== b.truncated ||
           a.binary !== b.binary ||
+          a.revision !== b.revision || a.conflict !== b.conflict ||
           a.touchedBySession !== b.touchedBySession
         ) {
           same = false
@@ -1092,7 +1134,7 @@ export class TaskVizStore {
         clearTimeout(rec.persistTimer)
         rec.persistTimer = undefined
       }
-      flushes.push(this.flushSession(rec.snapshot.sessionId).catch(() => undefined))
+      if (rec.dirty) flushes.push(this.flushSession(rec.snapshot.sessionId).catch(() => undefined))
     }
     await Promise.all([...flushes, ...this.pendingFlushes.values()])
     this.sessions.clear()

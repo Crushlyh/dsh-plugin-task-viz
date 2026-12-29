@@ -47,14 +47,18 @@ export interface FileDiffEntry {
   truncated?: boolean
   binary?: boolean
   touchedBySession: boolean
+  revision?: string
+  accepted?: number[]
+  conflict?: boolean
 }
 
-export type SubagentStatus = 'running' | 'waiting' | 'done' | 'failed'
+export type SubagentStatus = 'running' | 'waiting' | 'done' | 'failed' | 'cancelled'
 
 export interface SubagentNode {
   taskId: string
   parentSessionId: string
   childSessionId?: string
+  files?: string[]
   role: string
   status: SubagentStatus
   focus?: string
@@ -113,6 +117,7 @@ export interface FocusState {
 export type StepsAuthority = 'none' | 'tool-todo' | 'update_steps'
 
 export interface FilesSnapshot {
+  isGitRepo?: boolean
   mode: 'session' | 'workspace'
   touchedPaths: string[]
   entries: FileDiffEntry[]
@@ -120,6 +125,7 @@ export interface FilesSnapshot {
 }
 
 export interface SessionVizSnapshot {
+  activity?: import('./activity.js').RunActivity
   version: 1
   sessionId: string
   workspaceRoot: string
@@ -137,7 +143,9 @@ export interface SessionVizSnapshot {
   terminals: TerminalSnapshot[]
 }
 
-export type VizDeltaEvent =
+export type VizDeltaEvent = { at?: number } & VizPayload
+
+type VizPayload =
   | { sessionId: string; seq: number; type: 'focus.updated'; payload: FocusState }
   | {
       sessionId: string

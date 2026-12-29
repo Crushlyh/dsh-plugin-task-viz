@@ -20,6 +20,8 @@ before(async () => {
   writeFileSync(
     entry,
     [
+      `export * from ${JSON.stringify(resolve(root, 'src/shared/activity.ts').replaceAll('\\', '/'))}`,
+      `export * from ${JSON.stringify(resolve(root, 'src/client/components/FileReview.tsx').replaceAll('\\', '/'))}`,
       `export * from ${JSON.stringify(resolve(root, 'src/client/api.ts').replaceAll('\\', '/'))}`,
       `export * from ${JSON.stringify(resolve(root, 'src/client/search.ts').replaceAll('\\', '/'))}`,
       `export * from ${JSON.stringify(resolve(root, 'src/client/markdown.ts').replaceAll('\\', '/'))}`,
@@ -320,9 +322,20 @@ test('subscribeSessionViz shares the socket snapshot and fetches only on a seque
     sub2.dispose()
     assert.equal(sockets[0].closed, false)
 
+    sockets[0].close()
+    assert.equal(connStates[2].at(-1), false)
+    await new Promise(r => setTimeout(r, 550))
+    assert.equal(sockets.length, 2)
+    sockets[1].emitOpen()
+    sockets[1].emitMessage({ type: 'snapshot', snapshot: makeEmptySnapshot('s-shared', 7) })
+    assert.equal(received[2].at(-1).seq, 7)
+    assert.equal(received[0].length, 1)
+    assert.equal(connStates[2].at(-1), true)
+    assert.equal(fetchCount, 1)
+
     // Disposing final subscriber closes shared socket
     sub3.dispose()
-    assert.equal(sockets[0].closed, true)
+    assert.equal(sockets[1].closed, true)
   } finally {
     if (prevWs === undefined) delete globalThis.WebSocket
     else globalThis.WebSocket = prevWs
@@ -332,6 +345,55 @@ test('subscribeSessionViz shares the socket snapshot and fetches only on a seque
     else globalThis.document = prevDoc
     if (prevTransport === undefined) delete globalThis.__DSH_TRANSPORT__
     else globalThis.__DSH_TRANSPORT__ = prevTransport
+  }
+})
+
+test('a suspended animation frame keeps one latest state and releases timers on switch', async () => {
+  const out = join(tempDir, 'suspended.mjs')
+  await build({
+    entryPoints: [join(root, 'src/client/hooks/useTaskViz.ts')],
+    outfile: out, bundle: true, platform: 'node', format: 'esm',
+    plugins: [{
+      name: 'hook-harness',
+      setup(b) {
+        b.onResolve({ filter: /^(react|\.\.\/api\.js)$/ }, args => ({ path: args.path, namespace: 'mock' }))
+        b.onLoad({ filter: /.*/, namespace: 'mock' }, () => ({ contents: `
+          export const useState = v => [v, x => globalThis.hookHarness.updates.push(x)]
+          export const useEffect = fn => { globalThis.hookHarness.cleanup = fn() }
+          export const useCallback = fn => fn
+          export const subscribeSessionViz = (_, sub) => {
+            globalThis.hookHarness.sub = sub
+            return { dispose() {} }
+          }
+          export const readArtifactContent = () => {}
+          export const refreshFilesDiff = () => {}
+          export const resolveReviewRequest = () => {}
+          export const switchFilesDiffMode = () => {}
+        ` }))
+      },
+    }],
+  })
+  const { useTaskViz } = await import(pathToFileURL(out).href)
+  const saved = [globalThis.requestAnimationFrame, globalThis.cancelAnimationFrame]
+  const h = globalThis.hookHarness = { updates: [] }
+  let requests = 0
+  let cancelled = 0
+  try {
+    globalThis.requestAnimationFrame = () => ++requests
+    globalThis.cancelAnimationFrame = () => ++cancelled
+    useTaskViz('pending')
+    for (let seq = 1; seq <= 10000; seq++) h.sub.onDelta({}, { seq })
+    assert.equal(requests, 1)
+    await new Promise(r => setTimeout(r, 1050))
+    assert.deepEqual(h.updates, [null, false, { seq: 10000 }])
+    assert.equal(cancelled, 1)
+    h.sub.onDelta({}, { seq: 10001 })
+    h.cleanup()
+    assert.equal(cancelled, 2)
+  } finally {
+    h.cleanup?.()
+    delete globalThis.hookHarness
+    ;[globalThis.requestAnimationFrame, globalThis.cancelAnimationFrame] = saved
   }
 })
 
@@ -705,4 +767,17 @@ test('client mirrors runtime terminal pruning without mutating prior snapshots',
   assert.equal(next.terminals[0].entries[0].truncatedStdoutLines, 3)
   assert.equal(next.terminals[0].entries[0].truncatedStderrLines, 1)
   assert.deepEqual(old.stdout, ['one', 'two'])
+})
+
+test('tree is parent-first even after reordering, and split view aligns replacements', () => {
+  const parent = { parentSessionId: 's', childSessionId: 'child' }
+  const child = { parentSessionId: 'child', childSessionId: 'leaf' }
+  const rows = api.agentTree([child, parent])
+  assert.deepEqual(rows.map(r => r.depth), [0, 1])
+  assert.equal(rows[0].node, parent)
+  const pairs = api.splitRows('@@ -1,2 +1,3 @@\n-a\n+b\n+c\n unchanged')
+  assert.equal(pairs[1][0].raw, '-a')
+  assert.equal(pairs[1][1].raw, '+b')
+  assert.equal(pairs[2][0], undefined)
+  assert.equal(pairs[2][1].newLine, 2)
 })

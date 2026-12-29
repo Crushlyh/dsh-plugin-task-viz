@@ -1440,6 +1440,36 @@ test('many file previews and non-Git baselines stay within session budgets', asy
     cleanDir(baseDir)
   }
 })
+test('editor views and failed writes cannot turn later manual edits into undoable changes', async () => {
+  const baseDir = mkdtempSync(join(tmpdir(), 'tv-read-only-'))
+  const host = createMockHost()
+  createTaskVizApply({ defineTool })(host.ctx, { baseDir, diffDebounceMs: 60000 })
+  const { store, diffEngine } = host.getProvided()
+  const path = 'example.txt'
+  const target = join(baseDir, path)
+  const call = { sessionId: 'viewer', cwd: baseDir, name: 'str_replace_editor', arguments: { command: 'view', path } }
+  try {
+    writeFileSync(target, 'original')
+    await host.emitPreExecute(call)
+    await host.emitPostExecute(call, { value: 'ok' })
+    assert.deepEqual(store.getSnapshot('viewer').files.touchedPaths, [])
+    assert.equal(await diffEngine.journal.read(diffEngine.journal.key('viewer', baseDir, path)), undefined)
+    call.arguments.command = 'str_replace'
+    await host.emitPreExecute(call)
+    await host.emitPostExecute(call, { isError: true })
+    writeFileSync(target, 'manual')
+    await host.emitPreExecute(call)
+    writeFileSync(target, 'agent')
+    await host.emitPostExecute(call, { value: 'ok' })
+    const [file] = await diffEngine.refreshDiff('viewer', baseDir)
+    await diffEngine.fileAction('viewer', { path, action: 'undo', revision: file.revision })
+    assert.equal(readFileSync(target, 'utf8'), 'manual')
+  } finally {
+    await host.disposeAll()
+    cleanDir(baseDir)
+  }
+})
+
 test('session diff preserves staged and unstaged work, follows moves, and survives a restart', async () => {
   const baseDir = mkdtempSync(join(tmpdir(), 'tv-journal-'))
   const root = join(baseDir, 'repo')
@@ -1550,4 +1580,153 @@ test('deferred artifact review survives a restart and is scoped to its session',
   assert.equal(runtime.gate.drainDeferredNotices('original').length, 0)
   await resumed.disposeAll()
   cleanDir(baseDir)
+})
+test('review accepts one hunk, backs up and restores another, and rejects stale or conflicting edits', async () => {
+  const baseDir = mkdtempSync(join(tmpdir(), 'tv-review-files-'))
+  const root = join(baseDir, 'work')
+  mkdirSync(root)
+  const host = createMockHost()
+  createTaskVizApply({ defineTool })(host.ctx, { baseDir, diffDebounceMs: 60000 })
+  const { diffEngine } = host.getProvided()
+  const target = join(root, 'notes.txt')
+  const middle = '\r\nunchanged'.repeat(14) + '\r\n'
+  const before = 'manual' + middle + 'old'
+  const after = 'first' + middle + 'last'
+  const review = (revision, action, hunk) =>
+    diffEngine.fileAction('s', { path: 'notes.txt', revision, action, hunk })
+  const refresh = async () => (await diffEngine.refreshDiff('s', root))[0]
+  try {
+    writeFileSync(target, before)
+    await diffEngine.capturePreWriteBaseline('s', root, target)
+    writeFileSync(target, after)
+    await diffEngine.recordWrite('s', root, target)
+    const first = await refresh()
+    assert.ok(first.revision)
+    assert.equal((await review(first.revision, 'read')).text, after)
+    await review(first.revision, 'accept', 0)
+    await assert.rejects(review(first.revision, 'undo', 1))
+    const second = await refresh()
+    assert.deepEqual(second.accepted, [0])
+    await assert.rejects(review(second.revision, 'undo'))
+    await assert.rejects(review(second.revision, 'undo', 0))
+    await review(second.revision, 'undo', 1)
+    assert.equal(readFileSync(target, 'utf8'), 'first' + middle + 'old')
+    const backup = diffEngine.journal.key('s', root, 'notes.txt') + '.' + second.revision + '.backup'
+    assert.equal(JSON.parse(readFileSync(backup, 'utf8')).after, after)
+    const third = await refresh()
+    writeFileSync(target, 'manual revision')
+    await assert.rejects(review(third.revision, 'undo', 0))
+    await assert.rejects(diffEngine.fileAction('s', { action: 'read', path: '../private.txt' }))
+    assert.equal((await refresh()).conflict, true)
+    assert.equal(readFileSync(target, 'utf8'), 'manual revision')
+    writeFileSync(target, 'first' + middle + 'old')
+    await diffEngine.capturePreWriteBaseline('s', root, target)
+    writeFileSync(target, 'first' + middle + 'subsequent tool edit')
+    await diffEngine.recordWrite('s', root, target)
+    assert.equal((await refresh()).conflict, true)
+    await assert.rejects(review(third.revision, 'undo'))
+  } finally {
+    await host.disposeAll()
+    cleanDir(baseDir)
+  }
+})
+
+test('single-file undo is reversible, including new and deleted files and concurrent requests', async () => {
+  const baseDir = mkdtempSync(join(tmpdir(), 'tv-revert-'))
+  const host = createMockHost()
+  createTaskVizApply({ defineTool })(host.ctx, { baseDir, diffDebounceMs: 60000 })
+  const { diffEngine } = host.getProvided()
+  try {
+    for (const [name, before, after] of [['a', null, 'new'], ['d', 'deleted', null], ['m', 'manual', 'agent']]) {
+      const target = join(baseDir, name)
+      if (before !== null) writeFileSync(target, before)
+      await diffEngine.capturePreWriteBaseline(name, baseDir, name)
+      if (after === null) rmSync(target)
+      else writeFileSync(target, after)
+      await diffEngine.recordWrite(name, baseDir, name)
+      const [file] = await diffEngine.refreshDiff(name, baseDir)
+      const undo = () => diffEngine.fileAction(name, { action: 'undo', path: name, revision: file.revision })
+      const results = await Promise.allSettled([undo(), undo()])
+      assert.equal(results.filter(r => r.status === 'fulfilled').length, 1)
+      if (before === null) assert.throws(() => readFileSync(target), { code: 'ENOENT' })
+      else assert.equal(readFileSync(target, 'utf8'), before)
+      assert.deepEqual(await diffEngine.refreshDiff(name, baseDir), [])
+    }
+  } finally {
+    await host.disposeAll()
+    cleanDir(baseDir)
+  }
+})
+test('nested and concurrent agents report changed files and cancellation in the root session', async () => {
+  const baseDir = mkdtempSync(join(tmpdir(), 'tv-tree-'))
+  const host = createMockHost()
+  createTaskVizApply({ defineTool })(host.ctx, { baseDir })
+  const { store } = host.getProvided()
+  try {
+    for (const [parentSessionId, id] of [['root', 'a'], ['root', 'b'], ['a', 'nested']]) {
+      host.emitEvent('subagent/start', { parentSessionId, id, runId: 'run-' + id, provider: id })
+    }
+    store.addTouchedPath('nested', 'lib/main.ts')
+    host.emitEvent('subagent/end', { parentSessionId: 'a', id: 'nested', runId: 'run-nested', stopReason: 'cancelled' })
+    host.emitEvent('subagent/end', { parentSessionId: 'root', id: 'b', runId: 'run-b', stopReason: 'error' })
+    const nodes = store.getSnapshot('root').subagents
+    assert.equal(nodes.length, 3)
+    assert.equal(nodes[0].status, 'running')
+    assert.equal(nodes[1].status, 'failed')
+    assert.equal(nodes[2].parentSessionId, 'a')
+    assert.equal(nodes[2].status, 'cancelled')
+    assert.deepEqual(nodes[2].files, ['lib/main.ts'])
+  } finally {
+    await host.disposeAll()
+    cleanDir(baseDir)
+  }
+})
+
+test('read-only session switches preserve snapshots without writing them back', async () => {
+  const baseDir = mkdtempSync(join(tmpdir(), 'tv-revisit-'))
+  const store = new TaskVizStore(normalizeConfig({ baseDir }), { maxResidentSessions: 1 })
+  try {
+    store.setFocusExplicit('original', 'stable')
+    await store.flushSession('original')
+    const snap = store.getSnapshot('original')
+    for (const [transport, key] of [['http', 'result'], ['ws', 'snapshot']]) {
+      const body = JSON.parse(store.serializeSnapshot('original', transport))
+      assert.deepEqual(body[key], JSON.parse(JSON.stringify(snap)))
+    }
+    await store.ensureHydrated('empty')
+    await store.ensureHydrated('original')
+    assert.equal(store.getSnapshot('original').focus.text, 'stable')
+    await store.dispose()
+    assert.throws(() => readFileSync(join(baseDir, 'task-viz', 'empty.json')), { code: 'ENOENT' })
+  } finally {
+    await store.dispose()
+    cleanDir(baseDir)
+  }
+})
+
+test('activity counts completed commands once, bounds history, and starts a fresh turn', async () => {
+  const baseDir = mkdtempSync(join(tmpdir(), 'tv-activity-'))
+  const store = new TaskVizStore(normalizeConfig({ baseDir }))
+  try {
+    for (let i = 0; i < 150; i++) {
+      store.setFocusExplicit('s', 'activity ' + i)
+      for (const status of ['running', i % 3 === 0 ? 'failed' : 'completed']) {
+        store.upsertTerminalCommand('s', { terminalId: 't', entry: {
+          id: String(i), terminalId: 't', toolName: 'bash', command: 'test', status, startedAt: i,
+          stdout: [], stderr: [], truncatedStdoutLines: 0, truncatedStderrLines: 0,
+        } })
+      }
+    }
+    store.markTurnIdle('s')
+    const { activity } = store.getSnapshot('s')
+    assert.equal(activity.timeline.length, 100)
+    assert.equal(activity.commands, 150)
+    assert.equal(activity.failures, 50)
+    assert.ok(activity.endedAt >= activity.startedAt)
+    store.recordToolStart('s', 'new turn')
+    assert.equal(store.getSnapshot('s').activity.commands, 0)
+  } finally {
+    await store.dispose()
+    cleanDir(baseDir)
+  }
 })

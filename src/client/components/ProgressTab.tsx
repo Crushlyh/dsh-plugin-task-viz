@@ -6,6 +6,7 @@ import type {
   SubagentStatus,
   TaskStep,
 } from '../../shared/types.js'
+import { agentTree, type RunActivity } from '../../shared/activity.js'
 import { filterSteps, filterSubagents } from '../search.js'
 import { badgeStyle, theme } from '../theme.js'
 import { HighlightText } from './HighlightText.js'
@@ -23,6 +24,7 @@ const SUBAGENT_COLOR: Record<SubagentStatus, string> = {
   waiting: theme.warning,
   done: theme.success,
   failed: theme.error,
+  cancelled: theme.textSecondary,
 }
 
 function formatDuration(startedAt: number, endedAt?: number, now = Date.now()): string {
@@ -45,12 +47,14 @@ function LiveSubagentDuration({ startedAt }: { startedAt: number }) {
 
 export const ProgressTab = memo(function ProgressTab({
   focus,
+  activity,
   steps,
   subagents,
   searchQuery = '',
   activeMatchIndex = 0,
 }: {
   focus: FocusState
+  activity?: RunActivity
   steps: TaskStep[]
   subagents: SubagentNode[]
   searchQuery?: string
@@ -83,6 +87,26 @@ export const ProgressTab = memo(function ProgressTab({
 
   return (
     <div ref={containerRef} style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+      {activity && (
+        <details style={{ padding: 10, border: '1px solid ' + theme.border, borderRadius: 8, fontSize: 12 }}>
+          <summary style={{ cursor: 'pointer', lineHeight: 1.7 }}>
+            <strong>{activity.endedAt ? '本轮总结' : '执行时间线'}</strong>
+            {' · '}{doneCount}/{steps.length} 步 · {activity.commands} 条命令
+            {activity.failures > 0 && <span style={{ color: theme.error }}> · {activity.failures} 失败</span>}
+            {activity.endedAt && ' · ' + formatDuration(activity.startedAt, activity.endedAt)}
+          </summary>
+          <ol style={{ padding: 0, listStyle: 'none', maxHeight: 280, overflowY: 'auto', marginBottom: 0 }}>
+            {[...activity.timeline].reverse().map(item => (
+              <li key={item.seq} style={{ display: 'flex', gap: 10, padding: '5px 0', borderTop: '1px solid ' + theme.borderSubtle }}>
+                <time style={{ color: theme.textSecondary, fontFamily: theme.mono }}>
+                  {new Date(item.at).toTimeString().slice(0, 8)}
+                </time>
+                <span style={{ overflowWrap: 'anywhere', color: item.failed ? theme.error : theme.textPrimary }}>{item.text}</span>
+              </li>
+            ))}
+          </ol>
+        </details>
+      )}
       {/* Live Focus Card */}
       <section
         style={{
@@ -242,14 +266,15 @@ export const ProgressTab = memo(function ProgressTab({
           </div>
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-            {visibleSubagents.map((sub, idx) => {
+            {agentTree(visibleSubagents).map(({ node: sub, depth }, idx) => {
               const matchIdx = visibleSteps.length + idx
               const isActive = searchQuery !== '' && matchIdx === clampedIdx
               return (
                 <div
-                  key={sub.taskId}
+                  key={sub.parentSessionId + ':' + sub.taskId}
                   data-progress-match-idx={searchQuery ? matchIdx : undefined}
                   style={{
+                    marginLeft: Math.min(depth, 6) * 14,
                     padding: '8px 10px',
                     borderRadius: '6px',
                     backgroundColor: isActive ? 'rgba(245, 165, 36, 0.12)' : theme.bgLayer2,
@@ -281,6 +306,12 @@ export const ProgressTab = memo(function ProgressTab({
                         sub.focus
                       )}
                     </div>
+                  )}
+                  {!!sub.files?.length && (
+                    <details style={{ fontSize: 11, marginTop: 4 }}>
+                      <summary style={{ cursor: 'pointer' }}>最近变更 · {sub.files.length} 个文件</summary>
+                      {sub.files.map(file => <div key={file} style={{ fontFamily: theme.mono, overflowWrap: 'anywhere' }}>{file}</div>)}
+                    </details>
                   )}
                   {sub.error && (
                     <div style={{ marginTop: '4px', fontSize: '11px', color: theme.error }}>

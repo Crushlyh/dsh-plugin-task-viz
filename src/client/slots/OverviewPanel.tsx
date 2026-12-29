@@ -371,6 +371,7 @@ function OverviewPanelBody(props: OverviewPanelProps) {
       <div style={{ flex: 1, minHeight: 0, overflow: 'auto', padding: '12px' }}>
         {tab === 'progress' && (
           <ProgressTab
+            activity={snapshot.activity}
             focus={snapshot.focus}
             steps={snapshot.steps}
             subagents={snapshot.subagents}
@@ -380,6 +381,7 @@ function OverviewPanelBody(props: OverviewPanelProps) {
         )}
         {tab === 'files' && (
           <FilesTab
+            sessionId={sessionId}
             files={snapshot.files}
             isGitRepo={snapshot.isGitRepo}
             searchQuery={normalizedQuery}

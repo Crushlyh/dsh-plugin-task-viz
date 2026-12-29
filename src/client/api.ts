@@ -1,3 +1,4 @@
+import { pruneAgents, updateActivity } from '../shared/activity.js'
 import { MAX_TERMINAL_ENTRIES, withoutOutput } from '../shared/terminal.js'
 import type {
   ArtifactMeta,
@@ -78,7 +79,8 @@ export function applyDeltaToSnapshot(
   const base: SessionVizSnapshot = {
     ...prev,
     seq: event.seq,
-    updatedAt: Date.now(),
+    activity: updateActivity(prev.activity, event, event.at ?? Date.now()),
+    updatedAt: event.at ?? Date.now(),
   }
 
   switch (event.type) {
@@ -91,14 +93,14 @@ export function applyDeltaToSnapshot(
         stepsAuthority: event.payload.authority,
       }
     case 'subagent.upserted': {
-      const idx = prev.subagents.findIndex((s) => s.taskId === event.payload.taskId)
+      const idx = prev.subagents.findIndex((s) => s.taskId === event.payload.taskId && s.parentSessionId === event.payload.parentSessionId)
       const next = [...prev.subagents]
       if (idx >= 0) next[idx] = event.payload
       else next.push(event.payload)
-      return { ...base, subagents: next }
+      return { ...base, subagents: pruneAgents(next) }
     }
     case 'files.updated':
-      return { ...base, files: event.payload }
+      return { ...base, files: event.payload, isGitRepo: event.payload.isGitRepo ?? prev.isGitRepo }
     case 'artifact.upserted': {
       const idx = prev.artifacts.findIndex((a) => a.id === event.payload.id)
       const next = [...prev.artifacts]

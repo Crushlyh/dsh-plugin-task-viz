@@ -79,11 +79,14 @@ export function resolveSessionId(execOrPayload: unknown): string {
   return 'default'
 }
 
-function extractFilePaths(args?: Record<string, unknown>): string[] {
+function extractFilePaths(tool: string, args?: Record<string, unknown>): string[] {
   const paths = new Set<string>()
   function collect(input: unknown, depth: number) {
     if (!input || typeof input !== 'object' || depth > 3) return
     const obj = input as Record<string, unknown>
+    const name = obj.name ?? obj.tool ?? obj.toolName
+    if (tool === 'ops_batch' && typeof name === 'string' && !MUTATING_FILE_TOOLS.has(name)) return
+    if (obj.command === 'view') return
     for (const key of ['path', 'file_path', 'filePath', 'target', 'Path', 'from', 'to', 'source',
       'destination', 'oldPath', 'newPath', 'old_path', 'new_path']) {
       const val = obj[key]
@@ -353,14 +356,16 @@ function extractAssistantPreview(msg: unknown): string | undefined {
 
 function mapStopReasonToStatus(stopReason: unknown): SubagentStatus {
   const s = typeof stopReason === 'string' ? stopReason : ''
-  if (/error|fail|abort|cancel|timeout/i.test(s)) return 'failed'
+  if (/abort|cancel/i.test(s)) return 'cancelled'
+  if (/error|fail|timeout/i.test(s)) return 'failed'
   return 'done'
 }
 
 function mapSubagentStatus(eventType: string, rawStatus: unknown): SubagentStatus {
   const combined = `${eventType} ${typeof rawStatus === 'string' ? rawStatus : ''}`.toLowerCase()
-  if (combined.includes('fail') || combined.includes('error')) return 'failed'
-  if (combined.includes('done') || combined.includes('complete') || combined.includes('finish')) return 'done'
+  if (/abort|cancel/.test(combined)) return 'cancelled'
+  if (/fail|error|timeout/.test(combined)) return 'failed'
+  if (combined.includes('subagent/end') || combined.includes('done') || combined.includes('complete') || combined.includes('finish')) return 'done'
   if (combined.includes('wait') || combined.includes('pause') || combined.includes('idle')) return 'waiting'
   return 'running'
 }
@@ -439,7 +444,7 @@ export function installLifecycleCollectors(
           }
 
           if (MUTATING_FILE_TOOLS.has(toolName)) {
-            for (const targetPath of extractFilePaths(exec.arguments)) {
+            for (const targetPath of extractFilePaths(toolName, exec.arguments)) {
               await diffEngine.capturePreWriteBaseline(sessionId, workspaceRoot, targetPath)
             }
           } else if (SHELL_TOOLS.has(toolName)) {
@@ -503,7 +508,7 @@ export function installLifecycleCollectors(
 
           if (MUTATING_FILE_TOOLS.has(toolName)) {
             if (!result?.isError) {
-              for (const targetPath of extractFilePaths(exec.arguments)) {
+              for (const targetPath of extractFilePaths(toolName, exec.arguments)) {
                 await diffEngine.recordWrite(sessionId, workspaceRoot, targetPath)
               }
             }
@@ -602,7 +607,7 @@ export function installLifecycleCollectors(
           ...(typeof data['focus'] === 'string' ? { focus: data['focus'] } : {}),
           startedAt: typeof data['startedAt'] === 'number' ? data['startedAt'] : now,
           updatedAt: now,
-          ...(status === 'done' || status === 'failed' ? { endedAt: now } : {}),
+          ...(status === 'running' || status === 'waiting' ? {} : { endedAt: now }),
           ...(typeof data['error'] === 'string' ? { error: data['error'] } : {}),
         })
       }
@@ -630,7 +635,8 @@ export function installLifecycleCollectors(
       store.upsertSubagent(parentSessionId, {
         taskId,
         parentSessionId,
-        ...(typeof info['id'] === 'string' ? { childSessionId: info['id'] } : {}),
+        ...(typeof info['childSessionId'] === 'string' ? { childSessionId: info['childSessionId'] }
+          : typeof info['id'] === 'string' ? { childSessionId: info['id'] } : {}),
         role,
         status: 'running',
         ...(pending?.focus ? { focus: pending.focus } : {}),
@@ -659,7 +665,8 @@ export function installLifecycleCollectors(
       store.upsertSubagent(parentSessionId, {
         taskId,
         parentSessionId,
-        ...(typeof info['id'] === 'string' ? { childSessionId: info['id'] } : {}),
+        ...(typeof info['childSessionId'] === 'string' ? { childSessionId: info['childSessionId'] }
+          : typeof info['id'] === 'string' ? { childSessionId: info['id'] } : {}),
         role,
         status,
         ...(preview ? { focus: preview } : existing?.focus ? { focus: existing.focus } : {}),

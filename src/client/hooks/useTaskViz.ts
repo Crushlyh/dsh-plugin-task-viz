@@ -29,28 +29,38 @@ export function useTaskViz(sessionId: string | undefined): UseTaskVizResult {
     // even when a hidden tab suspends animation frames indefinitely.
     let pending: SessionVizSnapshot | null = null
     let frame: number | undefined
+    let fallback: ReturnType<typeof setTimeout> | undefined
+    const cancel = () => {
+      if (frame !== undefined) cancelAnimationFrame(frame)
+      if (fallback !== undefined) clearTimeout(fallback)
+      frame = fallback = undefined
+    }
     const flush = () => {
-      frame = undefined
+      cancel()
       if (pending) setSnapshot(pending)
       pending = null
     }
     const sub = subscribeSessionViz(sessionId, {
       onSnapshot: (snap) => {
+        cancel()
         pending = null
         setSnapshot(snap)
       },
       onDelta: (_, latest) => {
         pending = latest
         if (frame !== undefined) return
-        if (typeof requestAnimationFrame === 'function') frame = requestAnimationFrame(flush)
-        else flush()
+        if (typeof requestAnimationFrame === 'function') {
+          frame = requestAnimationFrame(flush)
+          // A hidden Electron window can pause animation frames after an action.
+          fallback = setTimeout(flush, 1000)
+        } else flush()
       },
       onConnectionChange: setConnected,
     })
 
     return () => {
       pending = null
-      if (frame !== undefined) cancelAnimationFrame(frame)
+      cancel()
       sub.dispose()
     }
   }, [sessionId])
@@ -68,7 +78,7 @@ export function useTaskViz(sessionId: string | undefined): UseTaskVizResult {
       if (!sessionId) return
       const res = await switchFilesDiffMode(sessionId, mode)
       setSnapshot((prev) =>
-        prev
+        prev?.sessionId === sessionId
           ? {
               ...prev,
               files: {
@@ -88,7 +98,7 @@ export function useTaskViz(sessionId: string | undefined): UseTaskVizResult {
     if (!sessionId) return
     const entries = await refreshFilesDiff(sessionId)
     setSnapshot((prev) =>
-      prev
+      prev?.sessionId === sessionId
         ? {
             ...prev,
             files: {
@@ -110,8 +120,8 @@ export function useTaskViz(sessionId: string | undefined): UseTaskVizResult {
   )
 
   return {
-    snapshot,
-    connected,
+    snapshot: snapshot?.sessionId === sessionId ? snapshot : null,
+    connected: connected && snapshot?.sessionId === sessionId,
     resolveReview,
     setFilesMode,
     refreshFiles,
