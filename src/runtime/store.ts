@@ -767,6 +767,7 @@ export class TaskVizStore {
     const normalized = relPath.replaceAll('\\', '/')
     if (!rec.snapshot.files.touchedPaths.includes(normalized)) {
       rec.snapshot.files.touchedPaths.push(normalized)
+      this.schedulePersist(rec)
     }
   }
 

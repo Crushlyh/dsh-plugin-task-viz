@@ -927,7 +927,7 @@ test('write_artifact infers kind and summary when omitted and still rejects inva
   cleanDir(baseDir)
 })
 
-test('capturePreWriteBaseline skips Git repos and refreshDiff coalesces concurrent calls', async () => {
+test('capturePreWriteBaseline records dirty Git worktrees and refreshDiff coalesces concurrent calls', async () => {
   const baseDir = mkdtempSync(join(tmpdir(), 'tv-git-skip-base-'))
   const gitDir = mkdtempSync(join(tmpdir(), 'tv-git-skip-repo-'))
   execFileSync('git', ['init'], { cwd: gitDir })
@@ -943,7 +943,7 @@ test('capturePreWriteBaseline skips Git repos and refreshDiff coalesces concurre
   const sessionId = 's-git-skip'
 
   await diffEngine.capturePreWriteBaseline(sessionId, gitDir, 'tracked.txt')
-  assert.equal(store.getBaseline(sessionId, 'tracked.txt'), undefined)
+  assert.equal(store.getBaseline(sessionId, 'tracked.txt').text, 'v1\n')
 
   writeFileSync(join(gitDir, 'tracked.txt'), 'v1\nv2\n', 'utf8')
   diffEngine.markFileTouched(sessionId, gitDir, 'tracked.txt')
@@ -1439,4 +1439,115 @@ test('many file previews and non-Git baselines stay within session budgets', asy
     await host.disposeAll()
     cleanDir(baseDir)
   }
+})
+test('session diff preserves staged and unstaged work, follows moves, and survives a restart', async () => {
+  const baseDir = mkdtempSync(join(tmpdir(), 'tv-journal-'))
+  const root = join(baseDir, 'repo')
+  mkdirSync(root)
+  const git = (...args) => execFileSync('git', args, { cwd: root })
+  git('init', '-q')
+  const target = join(root, 'file.txt')
+  writeFileSync(target, 'start\n')
+  git('add', '.')
+  git('-c', 'user.name=Tester', '-c', 'user.email=test@example.com', 'commit', '-qm', 'base')
+  writeFileSync(target, 'start\nstaged\n')
+  git('add', '.')
+  writeFileSync(target, 'start\nstaged\nmanual\n')
+  const cfg = { baseDir, diffDebounceMs: 60000 }
+  const start = () => {
+    const host = createMockHost()
+    createTaskVizApply({ defineTool })(host.ctx, cfg)
+    return host
+  }
+  let host = start()
+  try {
+    const edit = { sessionId: 'review', name: 'edit_file', cwd: root, arguments: { path: 'file.txt' } }
+    await host.emitPreExecute(edit)
+    writeFileSync(target, 'start\nstaged\nmanual\nagent\n')
+    await host.emitPostExecute(edit, { value: 'ok' })
+    const { store, diffEngine } = host.getProvided()
+    const [file] = await diffEngine.refreshDiff('review', root)
+    assert.equal(file.additions, 1)
+    assert.match(file.patch, /\+agent/)
+    assert.doesNotMatch(file.patch, /\+(staged|manual)/)
+    store.setFilesMode('review', 'workspace')
+    assert.equal((await diffEngine.refreshDiff('review', root))[0].additions, 3)
+    store.setFilesMode('review', 'session')
+    await host.disposeAll()
+    host = start()
+    const runtime = host.getProvided()
+    await runtime.store.ensureHydrated('review', root)
+    assert.equal((await runtime.diffEngine.refreshDiff('review', root))[0].additions, 1)
+    const move = { ...edit, name: 'move_file', arguments: { from: 'file.txt', to: '新 文件.txt' } }
+    await host.emitPreExecute(move)
+    git('mv', 'file.txt', '新 文件.txt')
+    await host.emitPostExecute(move, { value: 'ok' })
+    const moved = await runtime.diffEngine.refreshDiff('review', root)
+    assert.deepEqual(moved.map(f => f.status).sort(), ['A', 'D'])
+    runtime.store.setFilesMode('review', 'workspace')
+    const ws = await runtime.diffEngine.refreshDiff('review', root)
+    assert.ok(ws.some(e => e.path === '新 文件.txt'))
+  } finally {
+    await host.disposeAll()
+    cleanDir(baseDir)
+  }
+})
+
+test('non-Git changes past the RAM budget load on demand after restart, including line 501', async () => {
+  const baseDir = mkdtempSync(join(tmpdir(), 'tv-large-journal-'))
+  const root = join(baseDir, 'work')
+  mkdirSync(root)
+  const session = 'large'
+  for (const phase of ['write', 'restore']) {
+    const host = createMockHost()
+    createTaskVizApply({ defineTool })(host.ctx, { baseDir, diffDebounceMs: 60000 })
+    const { store, diffEngine } = host.getProvided()
+    try {
+      await store.ensureHydrated(session, root)
+      if (phase === 'write') {
+        for (let i = 0; i < 9; i++) {
+          const path = join(root, i + '.txt')
+          const body = ('a'.repeat(989) + '\n').repeat(500)
+          writeFileSync(path, body + 'original\n')
+          await diffEngine.capturePreWriteBaseline(session, root, path)
+          writeFileSync(path, body + 'modified\n')
+          await diffEngine.recordWrite(session, root, path)
+        }
+      }
+      const entries = await diffEngine.refreshDiff(session, root)
+      assert.equal(entries.length, 9)
+      for (const e of entries) {
+        assert.equal(e.status, 'M')
+        assert.equal(e.additions, 1)
+        assert.equal(e.deletions, 1)
+        assert.match(e.patch, /-original\n\+modified/)
+      }
+    } finally {
+      await host.disposeAll()
+    }
+  }
+  cleanDir(baseDir)
+})
+
+test('deferred artifact review survives a restart and is scoped to its session', async () => {
+  const baseDir = mkdtempSync(join(tmpdir(), 'tv-review-restart-'))
+  const host = createMockHost({ withWebServer: true })
+  createTaskVizApply({ defineTool })(host.ctx, { baseDir })
+  const { store } = host.getProvided()
+  const artifact = await store.writeArtifactFile('original', { name: 'plan.md', content: '# Plan', requestFeedback: true })
+  store.setPendingReview('original', {
+    reviewId: 'r', artifactId: artifact.id, artifactName: artifact.name,
+    kind: artifact.kind, summary: artifact.summary, createdAt: Date.now(),
+  })
+  await host.disposeAll()
+  const resumed = createMockHost({ withWebServer: true })
+  createTaskVizApply({ defineTool })(resumed.ctx, { baseDir })
+  const runtime = resumed.getProvided()
+  await runtime.store.ensureHydrated('original')
+  assert.equal(runtime.gate.resolveReview('different', 'r', true).ok, false)
+  assert.equal(runtime.gate.resolveReview('original', 'r', true).deferred, true)
+  assert.equal(runtime.gate.drainDeferredNotices('original').length, 1)
+  assert.equal(runtime.gate.drainDeferredNotices('original').length, 0)
+  await resumed.disposeAll()
+  cleanDir(baseDir)
 })

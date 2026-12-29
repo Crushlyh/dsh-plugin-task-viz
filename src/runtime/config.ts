@@ -3,7 +3,7 @@ import { resolve } from 'node:path'
 import type { ResolvedTaskVizConfig, TaskVizConfig } from '../shared/types.js'
 
 export const DEFAULT_CONFIG: ResolvedTaskVizConfig = Object.freeze({
-  baseDir: resolve(homedir(), '.dsh'),
+  baseDir: process.env.DSH_HOME ? resolve(process.env.DSH_HOME) : resolve(homedir(), '.dsh'),
   maxSteps: 12,
   diffDebounceMs: 300,
   snapshotDebounceMs: 600,

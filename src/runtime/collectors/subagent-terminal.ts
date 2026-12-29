@@ -25,6 +25,11 @@ const MUTATING_FILE_TOOLS = new Set([
   'ops_edit_file',
   'ops_replace',
   'ops_batch',
+  'delete_file',
+  'move_file',
+  'rename_file',
+  'ops_delete_file',
+  'ops_move_file',
 ])
 
 const SHELL_TOOLS = new Set([
@@ -74,13 +79,31 @@ export function resolveSessionId(execOrPayload: unknown): string {
   return 'default'
 }
 
-function extractFilePathArg(args?: Record<string, unknown>): string | undefined {
-  if (!args) return undefined
-  for (const key of ['path', 'file_path', 'filePath', 'target', 'Path']) {
-    const val = args[key]
-    if (typeof val === 'string' && val.trim() !== '') return val.trim()
+function extractFilePaths(args?: Record<string, unknown>): string[] {
+  const paths = new Set<string>()
+  function collect(input: unknown, depth: number) {
+    if (!input || typeof input !== 'object' || depth > 3) return
+    const obj = input as Record<string, unknown>
+    for (const key of ['path', 'file_path', 'filePath', 'target', 'Path', 'from', 'to', 'source',
+      'destination', 'oldPath', 'newPath', 'old_path', 'new_path']) {
+      const val = obj[key]
+      if (typeof val === 'string' && val.trim()) paths.add(val.trim())
+    }
+    for (const key of ['items', 'operations', 'calls', 'edits']) {
+      const list = obj[key]
+      if (Array.isArray(list)) for (const row of list) collect(row, depth + 1)
+    }
+    for (const key of ['arguments', 'args']) collect(obj[key], depth + 1)
+    for (const key of ['patch', 'input', 'patchText']) {
+      const patch = obj[key]
+      if (typeof patch !== 'string') continue
+      for (const m of patch.matchAll(/^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$/gm)) {
+        paths.add(m[1]!.trim())
+      }
+    }
   }
-  return undefined
+  collect(args, 0)
+  return [...paths]
 }
 
 function extractShellCommand(args?: Record<string, unknown>): string | undefined {
@@ -416,8 +439,7 @@ export function installLifecycleCollectors(
           }
 
           if (MUTATING_FILE_TOOLS.has(toolName)) {
-            const targetPath = extractFilePathArg(exec.arguments)
-            if (targetPath) {
+            for (const targetPath of extractFilePaths(exec.arguments)) {
               await diffEngine.capturePreWriteBaseline(sessionId, workspaceRoot, targetPath)
             }
           } else if (SHELL_TOOLS.has(toolName)) {
@@ -480,8 +502,11 @@ export function installLifecycleCollectors(
           }
 
           if (MUTATING_FILE_TOOLS.has(toolName)) {
-            const targetPath = extractFilePathArg(exec.arguments)
-            diffEngine.markFileTouched(sessionId, workspaceRoot, targetPath)
+            if (!result?.isError) {
+              for (const targetPath of extractFilePaths(exec.arguments)) {
+                await diffEngine.recordWrite(sessionId, workspaceRoot, targetPath)
+              }
+            }
           } else if (SHELL_TOOLS.has(toolName)) {
             const callId = typeof exec.callId === 'string' && exec.callId.trim() ? exec.callId.trim() : undefined
             let inflight: InflightShellEntry | undefined

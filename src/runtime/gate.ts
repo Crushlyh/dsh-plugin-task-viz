@@ -129,7 +129,7 @@ export class ReviewGateController {
     const pending = this.store.getPendingReview(sessionId)
     const entry = this.parked.get(reviewId)
 
-    if (!entry && (!pending || pending.reviewId !== reviewId)) {
+    if (!pending || pending.reviewId !== reviewId || (entry && entry.sessionId !== sessionId)) {
       return { ok: false, deferred: false }
     }
 

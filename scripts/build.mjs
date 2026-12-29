@@ -19,7 +19,7 @@ await Promise.all([
     target: 'node22',
     bundle: true,
     sourcemap: true,
-    external: ['@deepseek-ai/*', 'ws'],
+    external: ['@deepseek-ai/*', 'ws', 'diff'],
   }),
   build({
     entryPoints: [resolve(root, 'src/runtime/plugin.ts')],
@@ -29,7 +29,7 @@ await Promise.all([
     target: 'node22',
     bundle: true,
     sourcemap: true,
-    external: ['@deepseek-ai/*', 'ws'],
+    external: ['@deepseek-ai/*', 'ws', 'diff'],
   }),
   // DSH client module system: the bundle must self-register through
   // window.__ModuleLoader__.load({ id: <package name>, factory: (require) => exports }).
