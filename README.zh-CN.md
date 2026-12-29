@@ -68,7 +68,7 @@
 即使模型不主动调用上述工具，插件也会自动被动采集：
 - 基于工具调用推导的默认焦点。
 - 被动兼容 `todo_write` 步骤清单（一旦调用 `update_steps` 即以 `update_steps` 为准）。
-- Git Diff（支持中文/空格路径与会话中途 `git init`）及非 Git 写前快照对比。
+- 会话按首次写入前的内容对比，Git 工作区支持中文、空格路径与会话中途 `git init`。
 - 实时子代理任务（`subagent/start` & `subagent/end`）及秒级递增耗时。
 - 终端命令（`ops_bash`、`bash`、`pwsh` 等）结构化卡片，含 `stdout`/`stderr` 分层、退出码与耗时。
 
@@ -102,10 +102,10 @@
 
 ```bash
 # Desktop 配置
-dsh plugin --profile desktop add https://github.com/Crushlyh/dsh-plugin-task-viz/releases/download/v0.1.4/dsh-plugin-task-viz-0.1.4.tgz
+dsh plugin --profile desktop add https://github.com/Crushlyh/dsh-plugin-task-viz/releases/latest/download/dsh-plugin-task-viz.tgz
 
 # Web 配置
-dsh plugin --profile web add https://github.com/Crushlyh/dsh-plugin-task-viz/releases/download/v0.1.4/dsh-plugin-task-viz-0.1.4.tgz
+dsh plugin --profile web add https://github.com/Crushlyh/dsh-plugin-task-viz/releases/latest/download/dsh-plugin-task-viz.tgz
 ```
 
 ### 方式二：直接从 GitHub 安装
@@ -132,11 +132,19 @@ dsh plugin --profile desktop add .
 
 如需开箱即用体验全部可视化工具与终端采集功能，请将 Agent 预设切换为 **`standard`** 或 **`cordis`**（或通过 `dsh-ops` 的 `toolIndexFile` 显式注册宿主工具）。
 
+## 文件审阅与本地存储
+
+在「文件变更 → 本会话改动」展开文件，可预览当前文本，切换统一或分栏对比，按文件或代码块接受、撤销。接受只记录审阅结果，不会暂存或提交文件。确认撤销会改写工作区，也可能移除本次新增的文件。文件内容已改变时，请刷新并手动处理冲突。已接受的内容受保护，后续写入可能改变代码块位置时会禁用撤销。
+
+插件会把支持的文件工具写入前的原文保存在 `<baseDir>/task-viz/baselines/<sessionId>/`，默认每个文件最多 512 KiB。撤销前会生成 `.backup` 备份，JSON 中的 `path` 是文件路径，`after` 是撤销前的内容，值为 `null` 表示当时文件不存在。原文和备份可能包含私密内容，不会自动过期。请妥善保护数据目录，确认无需恢复后可在关闭 DSH 的情况下归档或清理旧会话数据。
+
+超限、二进制、预览被截断或缺少可核验版本的文件仅供查看。旧会话缺少原文时可能回退到 Git 对比。Shell 命令可能绕过文件工具采集，可切换到 Git 工作区查看。进度页保留最近 100 条时间线事件，子代理树显示每个任务最近涉及的 20 个路径。
+
 ## 配置项
 
 | 配置键 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `baseDir` | `~/.dsh` | `task-viz/` 快照与 `artifacts/` 存储根目录 |
+| `baseDir` | `DSH_HOME` 或 `~/.dsh` | `task-viz/` 快照、写前基线与 `artifacts/` 的存储根目录 |
 | `maxSteps` | `12` | `update_steps` 允许的最大步骤数 |
 | `diffDebounceMs` | `300` | 文件变更 Diff 刷新的防抖窗口（ms） |
 | `snapshotDebounceMs` | `600` | JSON 快照原子落盘的防抖窗口（ms） |
@@ -151,7 +159,7 @@ dsh plugin --profile desktop add .
 ### 内存与历史保留
 
 - 每个终端的所有命令共享输出上限，默认保留 500 行、200 KiB。单条命令的标准输出和错误输出各保留最多 200 行、32 KiB。达到上限会清理旧输出，最近 80 张命令卡片仍显示状态和耗时。超长命令只显示前 16,384 个 UTF-16 代码单元，并禁用复制命令。
-- 每个会话通常保留 8 个终端，运行中的终端受保护。文件预览正文共用 2 MiB，非 Git 写前基线共用 4 MiB。超限时文件列表会提示预览受限。限制只影响插件记录，不改变命令执行结果和工作区文件。
+- 每个会话通常保留 8 个终端，运行中的终端受保护。文件预览正文共用 2 MiB，写前基线的内存缓存共用 4 MiB，其余原文从磁盘按需读取。超限时文件列表会提示预览受限。
 - [稳定版路线图](ROADMAP.md) 包含压力测试与真实宿主验收项。
 
 ## 开发与校验

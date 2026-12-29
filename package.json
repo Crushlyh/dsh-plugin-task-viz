@@ -1,6 +1,6 @@
 {
   "name": "dsh-plugin-task-viz",
-  "version": "0.1.4",
+  "version": "1.0.0",
   "description": "Standalone Antigravity-style task execution visualization plugin (inline focus & steps, hybrid diff, artifact review gate, subagent & terminal overview) for DeepSeek Harness.",
   "icon": "icon.svg",
   "author": "Crushlyh",

@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.0.0 - 2026-12-29
+
+### File review
+- Compare supported file writes against the session’s first pre-write contents, even in a dirty Git worktree. Workspace mode compares with HEAD. Reload originals on demand after a restart.
+- Open text files in the panel, compare side by side and accept or undo a file or a single hunk. Undo requires confirmation, checks the recorded revision and saves a local backup. Conflicting changes disable undo.
+- Preserve user edits across failed writes and skip read-only editor views. Handle moves, deletions and small changes in large files.
+
+### Progress and performance
+- Show a bounded timeline, command totals, failures and elapsed time. Display nested agents, cancellation, parallel work and related files.
+- Skip snapshot writes for unchanged sessions and serialize directly for WebSocket and HTTP. Coalesce hidden-window updates and recover after reconnection.
+- Retain the terminal and preview limits introduced in 0.1.4. The 160-command stress test retained less than 1 MiB of extra Node heap after collection on the release test machine.
+
+### Upgrade and limitations
+- Restart the DSH host after upgrading. Desktop and Web routes require host admission. The standard and cordis presets expose the three Task Viz tools directly. PTC may restrict visibility.
+- The plugin stores local file originals and undo backups under `task-viz/baselines/` in the configured data directory. These may contain private text and persist until removed.
+- Workspace, truncated, binary and legacy previews without a verified revision are read-only. Shell edits outside supported file tools may appear only in Workspace. Session switch measurements cover the plugin panel, excluding the full chat history.
+
 ## 0.1.4 - 2026-12-29
 
 ### Fixed

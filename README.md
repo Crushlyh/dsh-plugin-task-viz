@@ -9,7 +9,7 @@ Standalone Antigravity-style task execution visualization plugin for **DeepSeek 
 - **Inline Focus & Live Checklist (`conversation.input.dock`)**: Displays the active phase focus and expandable step checklist aligned with the composer, auto-hides when idle, and pairs with a quick header utility button (`conversation.session.header.utilities`).
 - **4-in-1 Right Overview Panel (`sidebar.right.pane.tab`)** with **Cross-Tab Search**, match counters (`1/N`), `↑`/`↓` navigation (`Enter` / `Shift+Enter`), and diff-line highlight scrolling:
   1. **Progress & Subagents**: Live focus/idle status card, full step checklist (`update_steps` or passive `todo_write` compatibility), and real-time DSH subagent tracking (`subagent/start` & `subagent/end`).
-  2. **Files Changed (Hybrid Diff)**: Tracks session-touched files with debounced `git diff` (switchable between Session-only and full Workspace views), plus automatic pre-write snapshot unified diff for non-Git directories and stale workspace snapshot self-healing.
+  2. **Files Changed** compares supported writes with the contents immediately before the first edit. Switch to Workspace to inspect the full Git diff, including staged changes.
   3. **Artifacts & Review Gate**: Persists artifacts under `~/.dsh/artifacts/<sessionId>/` without polluting Git; `write_artifact(..., requestFeedback: true)` pauses execution until approved or rejected with feedback, and renders HTML artifacts inside a sandboxed `<iframe>`.
   4. **Terminals**: Fixed-capacity ring buffer (`500` lines / `200 KB` per terminal) with truncation counters.
 - **Zero-Config Graceful Degradation**: Works across **Web**, **Electron Desktop** (`dsh-app://app/`), **CLI** (compact stderr updates + TTY prompt), and **Headless** (`fail-fast` or `auto-approve`).
@@ -68,7 +68,7 @@ Supported kinds: `plan`, `walkthrough`, `report`, `diagram`, `html` (`html` rend
 Even if the model does not call these tools explicitly, the plugin automatically captures:
 - Fallback focus derived from active tool calls.
 - Passive `todo_write` checklists (until `update_steps` takes authority).
-- Git diffs (including Chinese/space paths and mid-session `git init`) or non-Git pre-write snapshots.
+- Session diffs from pre-write snapshots, with Git workspace support for Chinese names, spaces and mid-session `git init`.
 - Real-time DSH subagents (`subagent/start` & `subagent/end`) with live ticking duration.
 - Shell commands (`ops_bash`, `bash`, `pwsh`, etc.) as structured cards with `stdout`/`stderr`, exit code, and duration.
 
@@ -102,10 +102,10 @@ Add a `config:` block under the `task-viz` entry in your profile's `cordis.patch
 
 ```bash
 # Desktop profile
-dsh plugin --profile desktop add https://github.com/Crushlyh/dsh-plugin-task-viz/releases/download/v0.1.4/dsh-plugin-task-viz-0.1.4.tgz
+dsh plugin --profile desktop add https://github.com/Crushlyh/dsh-plugin-task-viz/releases/latest/download/dsh-plugin-task-viz.tgz
 
 # Web profile
-dsh plugin --profile web add https://github.com/Crushlyh/dsh-plugin-task-viz/releases/download/v0.1.4/dsh-plugin-task-viz-0.1.4.tgz
+dsh plugin --profile web add https://github.com/Crushlyh/dsh-plugin-task-viz/releases/latest/download/dsh-plugin-task-viz.tgz
 ```
 
 ### Option B: Install directly from GitHub
@@ -132,11 +132,19 @@ If you have `dsh-ops` enabled and the session/default Agent Preset is set to **`
 
 To use all task visualization tools and terminal capture out of the box, switch the Agent Preset to **`standard`** or **`cordis`** (or explicitly register host tools in `dsh-ops` via `toolIndexFile`).
 
+## File review and local storage
+
+In **Files → Session**, expand a change to preview the current text, switch between unified and side-by-side views, or accept a file or hunk. Acceptance records a review decision locally. It leaves the Git index alone. Undo changes the working file after confirmation, and can remove a newly created file. If the content has changed, refresh and resolve the conflict manually. Accepted changes are protected. Later writes that could invalidate their positions disable undo.
+
+The plugin saves originals for supported file tools (up to 512 KiB per file by default) under `<baseDir>/task-viz/baselines/<sessionId>/`. A `.backup` JSON file records the path and content immediately before each undo. A null `after` means the file was absent. These files can include private text and have no automatic expiry. Keep the data directory private. After closing DSH, archive or remove obsolete session data if you no longer need recovery.
+
+Large, binary, truncated and unverified changes remain read-only. Older sessions without originals may fall back to Git. Shell operations can bypass the file hooks. Use Workspace for the broader Git view. The progress tab retains up to 100 timeline events and shows nested agents with their latest 20 touched paths.
+
 ## Configuration
 
 | Key | Default | Description |
 | :--- | :--- | :--- |
-| `baseDir` | `~/.dsh` | Root folder for `task-viz/` snapshots and `artifacts/` |
+| `baseDir` | `DSH_HOME` or `~/.dsh` | Root folder for `task-viz/` snapshots, baselines and `artifacts/` |
 | `maxSteps` | `12` | Maximum checklist items accepted by `update_steps` |
 | `diffDebounceMs` | `300` | Debounce window for refreshing file diffs |
 | `snapshotDebounceMs` | `600` | Debounce window for atomic JSON snapshot writes |
@@ -151,7 +159,7 @@ To use all task visualization tools and terminal capture out of the box, switch 
 ### Memory and retention
 
 - Command output shares the per-terminal budget (500 lines and 200 KiB by default). Each command stream retains up to 200 lines and 32 KiB. Older output expires first, while the latest 80 cards retain status and timing. Commands longer than 16,384 UTF-16 code units are shortened and cannot be copied from the card.
-- Each session normally retains eight terminals, protecting running jobs. Diff previews share 2 MiB and non-Git pre-write baselines share 4 MiB per session. Files remain listed with a notice when previews are limited. These limits only affect plugin history and previews.
+- Each session normally retains eight terminals, protecting running jobs. Diff previews share 2 MiB and the in-memory baseline cache holds up to 4 MiB per session. Other originals load from disk on demand. The limits apply to plugin history and previews.
 - See the [roadmap](ROADMAP.md) for stress tests and host verification.
 
 ## Development & Verification
