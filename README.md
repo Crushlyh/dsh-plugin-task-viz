@@ -16,15 +16,15 @@ Lightweight task visualization plugin for **DeepSeek Harness (`dsh`)**.
 
 ## Screenshots
 
-Development preview with sample data. The 1.0.0 release still uses the earlier layout.
+Task Viz 1.1.0 with sample session data.
 
 | Progress | Compact mode | Settings and diagnostics |
 | :---: | :---: | :---: |
 | ![Progress and agents](assets/screenshots/panel-progress.png) | ![Narrow dark sidebar](assets/screenshots/panel-dark.png) | ![Loading preferences and diagnostics](assets/screenshots/panel-settings.png) |
 
-In the [development file panel](assets/screenshots/panel-files.png), use the folder button to group files by directory. The pending filter includes partially accepted files. Line totals follow the filter. An asterisk indicates that binary or incomplete previews were excluded. Acceptance progress covers all reviewable files in scope. Clearing a search restores your filter and folded folders.
+In the [file review panel](assets/screenshots/panel-files.png), use the folder button to group files by directory. The pending filter includes partially accepted files. Line totals follow the filter. An asterisk indicates that binary or incomplete previews were excluded. Acceptance progress covers all reviewable files in scope. Clearing a search restores your filter and folded folders.
 
-### 1.0.0 interface
+### Earlier layout (1.0.0)
 
 | Progress & Inline Dock | Hybrid Diff & Cross-Tab Search |
 | :---: | :---: |
@@ -84,7 +84,7 @@ Even if the model does not call these tools explicitly, the plugin automatically
 
 ### 3. Interactive Controls & Shortcuts
 
-In the development build, open the sliders at the top right for on-demand loading, tab counts and compact spacing. Preferences are local to the client. The default stream skips file patches and terminal logs until the corresponding tab opens. Cross-tab search requests both and indexes the first 1,000 file matches. Unified diffs render a window of rows around the viewport. Use the copy patch action for the entire available preview.
+Open the sliders at the top right for on-demand loading, tab counts and compact spacing. Preferences are local to the client. The default stream skips file patches and terminal logs until the corresponding tab opens. Cross-tab search requests both and indexes the first 1,000 file matches. Unified diffs render a window of rows around the viewport. Use the copy patch action for the entire available preview.
 
 Diagnostics run only when you open settings, refresh or release idle cache. First snapshot latency starts at subscription and excludes rendering the conversation. Text sizes count UTF-8 bytes. Releasing cache keeps active, subscribed, unsaved and pending-review sessions and leaves disk history and backups intact.
 

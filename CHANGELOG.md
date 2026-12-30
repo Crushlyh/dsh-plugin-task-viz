@@ -1,6 +1,14 @@
 # Changelog
 
-## Unreleased
+## 1.1.0 - 2026-12-30
+
+### 轻量侧栏与文件审阅
+
+- 新增紧凑布局、步骤进度环和缓存诊断。可手动释放已保存的空闲会话，保留历史记录。
+- 文件列表支持目录折叠、审阅状态筛选和增删行统计。搜索会覆盖折叠目录，清空后恢复原视图。
+- 文件差异和终端日志按需加载。快速切换会话时取消尚未启动的后台连接，主动打开侧栏会立即连接。
+
+### Sidebar and file review
 
 - Wait 180 ms before starting a passive session connection. Cancel it if the session is left before then. Opening the panel bypasses the wait.
 - Group changed files by folder and filter by review state or change type. Show line totals for the filtered list and acceptance progress across eligible files. Partially accepted files stay pending.
@@ -9,6 +17,16 @@
 - Add a compact sidebar, step completion ring, local display preferences and on-demand cache diagnostics. Release saved idle sessions without deleting history.
 - Virtualize long unified diffs. Limit file navigation to 1,000 matches and bound highlights in repetitive lines. Expand the timeline only when requested.
 - Minify the browser bundle and add a summary payload budget to the memory regression check.
+
+### 验证范围 / Verification
+
+独立 Desktop 环境完成了侧栏切换与草稿输入测试。两次空闲恢复测试中，宿主进程均在测试完成前退出，原因待查。
+
+Desktop session switching and draft input passed in an isolated profile. Idle recovery remains unverified because the test host exited before both runs completed. The cause is unknown.
+
+### Installation
+
+[Download the 1.1.0 package](https://github.com/Crushlyh/dsh-plugin-task-viz/releases/download/v1.1.0/dsh-plugin-task-viz-1.1.0.tgz) or use the [stable download](https://github.com/Crushlyh/dsh-plugin-task-viz/releases/latest/download/dsh-plugin-task-viz.tgz). Restart the host after updating.
 
 ## 1.0.0 - 2026-12-29
 

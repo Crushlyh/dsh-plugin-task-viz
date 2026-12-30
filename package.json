@@ -1,7 +1,7 @@
 {
   "name": "dsh-plugin-task-viz",
-  "version": "1.0.0",
-  "description": "Standalone Antigravity-style task execution visualization plugin (inline focus & steps, hybrid diff, artifact review gate, subagent & terminal overview) for DeepSeek Harness.",
+  "version": "1.1.0",
+  "description": "Lightweight task visualization for DeepSeek Harness with inline progress, file review, artifact approvals, subagent tracking and on-demand terminal logs.",
   "icon": "icon.svg",
   "author": "Crushlyh",
   "license": "MIT",
