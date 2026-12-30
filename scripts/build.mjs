@@ -39,6 +39,7 @@ await Promise.all([
     entryPoints: [resolve(root, 'src/client/index.ts')],
     outfile: resolve(libDir, 'client.js'),
     platform: 'browser',
+    minify: true,
     format: 'cjs',
     target: 'es2022',
     jsx: 'automatic',

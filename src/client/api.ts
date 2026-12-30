@@ -4,6 +4,7 @@ import type {
   ArtifactMeta,
   FilesSnapshot,
   SessionVizSnapshot,
+  SnapshotView,
   VizDeltaEvent,
 } from '../shared/types.js'
 
@@ -84,6 +85,13 @@ export function applyDeltaToSnapshot(
   }
 
   switch (event.type) {
+    case 'counts.updated':
+      return {
+        ...base,
+        fileCount: event.payload.fileCount ?? prev.fileCount,
+        commandCount: event.payload.commandCount ?? prev.commandCount,
+        isGitRepo: event.payload.isGitRepo ?? prev.isGitRepo,
+      }
     case 'focus.updated':
       return { ...base, focus: event.payload }
     case 'steps.updated':
@@ -180,38 +188,73 @@ export function applyDeltaToSnapshot(
 
 export interface SessionVizSubscription {
   dispose: () => void
+  setView: (view: SnapshotView) => void
 }
 
 interface SessionVizCallbacks {
+  // Passive dock, title and review observers can wait for the host to switch chats.
+  defer?: boolean
+  view?: SnapshotView
   onSnapshot: (snapshot: SessionVizSnapshot) => void
   onDelta: (event: VizDeltaEvent, latest: SessionVizSnapshot | null) => void
   onConnectionChange?: (connected: boolean) => void
 }
 
 interface SharedSessionChannel {
+  view: SnapshotView
+  reconcile: () => void
+  firstSnapshotMs?: number
   subscribers: Set<SessionVizCallbacks>
   latestSnapshot: SessionVizSnapshot | null
   connected: boolean
   ws?: WebSocket
+  startTimer?: ReturnType<typeof setTimeout>
+  start?: () => void
   retryTimer?: ReturnType<typeof setTimeout>
   initialTimer?: ReturnType<typeof setTimeout>
   request?: AbortController
   backoffMs: number
   lastSeq: number
-  resyncing: boolean
   disposed: boolean
 }
 
 const sharedChannels = new Map<string, SharedSessionChannel>()
 
-function createSharedChannel(sessionId: string): SharedSessionChannel {
+export function firstSnapshotMs(sessionId: string) {
+  return sharedChannels.get(sessionId)?.firstSnapshotMs
+}
+
+function createSharedChannel(sessionId: string, view: SnapshotView): SharedSessionChannel {
+  const started = performance.now()
   const channel: SharedSessionChannel = {
+    view,
+    reconcile: () => {
+      let files = false
+      let terminals = false
+      for (const sub of channel.subscribers) {
+        const scope = sub.view ?? 'full'
+        files ||= scope === 'files' || scope === 'full'
+        terminals ||= scope === 'terminals' || scope === 'full'
+      }
+      const next = files ? terminals ? 'full' : 'files' : terminals ? 'terminals' : 'summary'
+      if (channel.start) {
+        channel.view = next
+        if ([...channel.subscribers].some(sub => !sub.defer)) channel.start()
+        return
+      }
+      if (next === channel.view) return
+      channel.view = next
+      channel.request?.abort()
+      channel.request = undefined
+      clearTimeout(channel.initialTimer)
+      channel.initialTimer = setTimeout(() => void resync(), 1000)
+      if (channel.ws?.readyState === 1) channel.ws.send(next)
+    },
     subscribers: new Set(),
     latestSnapshot: null,
     connected: false,
     backoffMs: 500,
     lastSeq: -1,
-    resyncing: false,
     disposed: false,
   }
 
@@ -223,6 +266,8 @@ function createSharedChannel(sessionId: string): SharedSessionChannel {
   }
 
   const notifySnapshot = (snap: SessionVizSnapshot): void => {
+    if (snap.view && snap.view !== channel.view) return
+    channel.firstSnapshotMs ??= performance.now() - started
     clearTimeout(channel.initialTimer)
     channel.initialTimer = undefined
     channel.latestSnapshot = snap
@@ -243,19 +288,17 @@ function createSharedChannel(sessionId: string): SharedSessionChannel {
   }
 
   const resync = async (): Promise<void> => {
-    if (channel.resyncing || channel.disposed) return
-    channel.resyncing = true
-    channel.request = new AbortController()
+    if (channel.request || channel.disposed) return
+    const request = channel.request = new AbortController()
     try {
-      const snap = await callTaskVizApi<SessionVizSnapshot>('snapshot', { sessionId }, channel.request.signal)
-      if (!channel.disposed && snap.seq >= channel.lastSeq) {
+      const snap = await callTaskVizApi<SessionVizSnapshot>('snapshot', { sessionId, view: channel.view }, request.signal)
+      if (!request.signal.aborted && !channel.disposed && snap.seq >= channel.lastSeq) {
         notifySnapshot(snap)
       }
     } catch {
       // Ignore transient resync failure; WS reconnect will retry.
     } finally {
-      channel.request = undefined
-      channel.resyncing = false
+      if (channel.request === request) channel.request = undefined
     }
   }
 
@@ -272,10 +315,11 @@ function createSharedChannel(sessionId: string): SharedSessionChannel {
   const connect = (): void => {
     if (channel.disposed) return
 
+    const requested = channel.view
     let url: string
     try {
       url = hostWebSocketUrl(
-        `task-viz/ws?sessionId=${encodeURIComponent(sessionId)}`,
+        `task-viz/ws?sessionId=${encodeURIComponent(sessionId)}&view=${requested}`,
       ).href
     } catch {
       scheduleReconnect()
@@ -294,6 +338,7 @@ function createSharedChannel(sessionId: string): SharedSessionChannel {
     ws.onopen = () => {
       if (channel.disposed || channel.ws !== ws) return
       channel.backoffMs = 500
+      if (requested !== channel.view) ws.send(channel.view)
       notifyConnection(true)
     }
 
@@ -304,6 +349,9 @@ function createSharedChannel(sessionId: string): SharedSessionChannel {
           | { type: 'snapshot'; snapshot: SessionVizSnapshot }
           | { type: 'delta'; event: VizDeltaEvent }
         if (frame.type === 'snapshot') {
+          if (frame.snapshot.view && frame.snapshot.view !== channel.view) return
+          channel.request?.abort()
+          channel.request = undefined
           notifySnapshot(frame.snapshot)
         } else if (frame.type === 'delta') {
           if (frame.event.seq <= channel.lastSeq) return
@@ -331,9 +379,15 @@ function createSharedChannel(sessionId: string): SharedSessionChannel {
     }
   }
 
-  // The socket opens with a full snapshot. Fetch only for slow/offline sockets or gaps.
-  channel.initialTimer = setTimeout(() => void resync(), 1000)
-  connect()
+  // Briefly visiting a chat should cost no socket, disk read or snapshot.
+  // An explicitly opened panel starts the same channel immediately.
+  channel.start = () => {
+    clearTimeout(channel.startTimer)
+    channel.start = undefined
+    channel.initialTimer = setTimeout(() => void resync(), 1000)
+    connect()
+  }
+  channel.startTimer = setTimeout(channel.start, 180)
 
   return channel
 }
@@ -344,11 +398,12 @@ export function subscribeSessionViz(
 ): SessionVizSubscription {
   let channel = sharedChannels.get(sessionId)
   if (!channel) {
-    channel = createSharedChannel(sessionId)
+    channel = createSharedChannel(sessionId, callbacks.view ?? 'full')
     sharedChannels.set(sessionId, channel)
   }
 
   channel.subscribers.add(callbacks)
+  channel.reconcile()
   callbacks.onConnectionChange?.(channel.connected)
   if (channel.latestSnapshot !== null) {
     callbacks.onSnapshot(channel.latestSnapshot)
@@ -356,6 +411,11 @@ export function subscribeSessionViz(
 
   let unsubscribed = false
   return {
+    setView: (view) => {
+      if (unsubscribed || callbacks.view === view) return
+      callbacks.view = view
+      channel.reconcile()
+    },
     dispose: () => {
       if (unsubscribed) return
       unsubscribed = true
@@ -364,6 +424,7 @@ export function subscribeSessionViz(
       active.subscribers.delete(callbacks)
       if (active.subscribers.size === 0) {
         active.disposed = true
+        clearTimeout(active.startTimer)
         clearTimeout(active.initialTimer)
         active.request?.abort()
         active.latestSnapshot = null
@@ -375,7 +436,7 @@ export function subscribeSessionViz(
         active.ws = undefined
         ws?.close()
         sharedChannels.delete(sessionId)
-      }
+      } else active.reconcile()
     },
   }
 }

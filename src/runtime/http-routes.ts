@@ -5,6 +5,7 @@ import type {
   DshHostContext,
   DshHttpRequest,
   DshHttpResponse,
+  SnapshotView,
   VizDeltaEvent,
 } from '../shared/types.js'
 import type { HybridDiffEngine } from './collectors/diff-engine.js'
@@ -13,6 +14,10 @@ import { resolveSessionCwd } from './session-cwd.js'
 import type { TaskVizStore } from './store.js'
 
 const MAX_JSON_BODY_BYTES = 1024 * 1024
+
+function validView(input: unknown): SnapshotView | undefined {
+  return input === 'summary' || input === 'files' || input === 'terminals' || input === 'full' ? input : undefined
+}
 
 function writeJson(res: DshHttpResponse, status: number, body: unknown): void {
   writeJsonText(res, status, JSON.stringify(body))
@@ -90,7 +95,17 @@ export function registerTaskVizRoutes(deps: {
           if (method === 'snapshot') {
             const workspaceRoot = await resolveSessionCwd(ctx, sessionId)
             await store.ensureHydrated(sessionId, workspaceRoot)
-            writeJsonText(res, 200, store.serializeSnapshot(sessionId, 'http'))
+            writeJsonText(res, 200, store.serializeSnapshot(sessionId, 'http', validView(body.view)))
+            return
+          }
+
+          if (method === 'diagnostics') {
+            if (req.headers?.['content-type']?.split(';')[0]?.trim() !== 'application/json') {
+              writeJson(res, 415, { ok: false, error: { message: 'JSON required' } })
+              return
+            }
+            await store.ensureHydrated(sessionId)
+            writeJson(res, 200, { ok: true, result: store.diagnostics(sessionId, body.releaseIdle === true) })
             return
           }
 
@@ -221,7 +236,7 @@ export function registerTaskVizRoutes(deps: {
 
   // 3. Real-time Delta WebSocket: WS /task-viz/ws?sessionId=...
   if (typeof webServer.registerUpgrade === 'function') {
-    const wss = new WebSocketServer({ noServer: true })
+    const wss = new WebSocketServer({ noServer: true, maxPayload: 128 })
     disposers.push(
       webServer.registerUpgrade({
         auth: 'required',
@@ -265,12 +280,27 @@ async function attachVizSocket(
   try {
     const url = new URL(req.url ?? '/', 'http://dsh.internal')
     const sessionId = url.searchParams.get('sessionId') ?? 'default'
+    let view = validView(url.searchParams.get('view'))
+    let ready = false
+    const sendSnapshot = () => {
+      if (ws.readyState !== WebSocket.OPEN) return
+      if (ws.bufferedAmount > 8 * 1024 * 1024) return ws.terminate()
+      ws.send(store.serializeSnapshot(sessionId, 'ws', view))
+    }
+    ws.on('error', () => ws.terminate())
+    ws.on('message', (message, binary) => {
+      const next = !binary && validView(message.toString())
+      if (!next || next === view) return
+      view = next
+      if (ready) sendSnapshot()
+    })
     const workspaceRoot = await resolveSessionCwd(ctx, sessionId)
     await store.ensureHydrated(sessionId, workspaceRoot)
 
     // The connection may already have closed while resolving the session.
     if (ws.readyState !== WebSocket.OPEN) return
-    ws.send(store.serializeSnapshot(sessionId, 'ws'))
+    ready = true
+    sendSnapshot()
 
     const unsubscribe = store.subscribe(sessionId, (event: VizDeltaEvent) => {
       if (ws.readyState !== WebSocket.OPEN) return
@@ -279,7 +309,7 @@ async function attachVizSocket(
         ws.terminate()
         return
       }
-      ws.send(JSON.stringify({ type: 'delta', event }))
+      ws.send(JSON.stringify({ type: 'delta', event: view ? store.projectDelta(event, view) : event }))
     })
 
     ws.on('close', unsubscribe)

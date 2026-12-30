@@ -124,7 +124,13 @@ export interface FilesSnapshot {
   updatedAt: number
 }
 
+export type SnapshotView = 'summary' | 'files' | 'terminals' | 'full'
+
 export interface SessionVizSnapshot {
+  /** Only present on scoped wire snapshots. Omitted collections have a count instead. */
+  view?: SnapshotView
+  fileCount?: number
+  commandCount?: number
   activity?: import('./activity.js').RunActivity
   version: 1
   sessionId: string
@@ -146,6 +152,12 @@ export interface SessionVizSnapshot {
 export type VizDeltaEvent = { at?: number } & VizPayload
 
 type VizPayload =
+  | { sessionId: string; seq: number; type: 'counts.updated'; payload: {
+      fileCount?: number
+      isGitRepo?: boolean
+      commandCount?: number
+      command?: Pick<TerminalCommandEntry, 'status' | 'toolName'>
+    } }
   | { sessionId: string; seq: number; type: 'focus.updated'; payload: FocusState }
   | {
       sessionId: string

@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { EventEmitter } from 'node:events'
+import { EventEmitter, once } from 'node:events'
+import { createServer } from 'node:http'
+import { WebSocket } from 'ws'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -140,13 +142,13 @@ function createMockHost({ withWebServer = false, admitAll = true, services = {} 
   }
 }
 
-function mockHttpCall(route, { method = 'POST', url, body } = {}) {
+function mockHttpCall(route, { method = 'POST', url, body, headers = {} } = {}) {
   return new Promise((resolve) => {
     const stream = Readable.from(body !== undefined ? [JSON.stringify(body)] : [])
     const req = Object.assign(stream, {
       method,
       url,
-      headers: {},
+      headers,
     })
     const headersOut = {}
     let statusCode = 200
@@ -166,6 +168,100 @@ function mockHttpCall(route, { method = 'POST', url, body } = {}) {
 }
 
 const defineTool = (def) => def
+
+test('one socket projects hidden collections and switches views without missing events', { timeout: 8000 }, async () => {
+  const baseDir = mkdtempSync(join(tmpdir(), 'tv-view-'))
+  const host = createMockHost({ withWebServer: true })
+  createTaskVizApply({ defineTool })(host.ctx, { baseDir })
+  const { store } = host.getProvided()
+  const server = createServer()
+  const sid = 'view'
+  let ws
+  try {
+    server.on('upgrade', host.upgrades[0].handler)
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    store.setFocusExplicit(sid, 'visible')
+    store.updateFilesEntries(sid, [{ path: 'x', patch: 'file-body', status: 'M' }])
+    ws = new WebSocket('ws://127.0.0.1:' + server.address().port + '/task-viz/ws?sessionId=view&view=summary')
+    const receive = async () => JSON.parse((await once(ws, 'message'))[0].toString())
+    const { snapshot } = await receive()
+    assert.equal(snapshot.view, 'summary')
+    assert.equal(snapshot.fileCount, 1)
+    assert.deepEqual(snapshot.files.entries, [])
+    assert.equal(snapshot.focus.text, 'visible')
+    store.upsertTerminalCommand(sid, { terminalId: 'shell', entry: {
+      id: '1', terminalId: 'shell', command: 'private-command', toolName: 'bash', status: 'completed',
+      stdout: ['log-body'], stderr: [], startedAt: 1, truncatedStdoutLines: 0, truncatedStderrLines: 0,
+    } })
+    const { event } = await receive()
+    assert.equal(event.seq, snapshot.seq + 1)
+    assert.equal(event.type, 'counts.updated')
+    assert.equal(event.payload.commandCount, 1)
+    assert.doesNotMatch(JSON.stringify(event), /private-command|log-body/)
+    ws.send('files')
+    const files = (await receive()).snapshot
+    assert.equal(files.files.entries[0].patch, 'file-body')
+    assert.deepEqual(files.terminals, [])
+    ws.send('terminals')
+    const terminals = (await receive()).snapshot
+    assert.equal(terminals.terminals[0].entries[0].stdout[0], 'log-body')
+    assert.equal(terminals.fileCount, 1)
+    store.updateFilesEntries(sid, [{ path: 'x', patch: 'new-body', status: 'M' }])
+    const fileEvent = (await receive()).event
+    assert.equal(fileEvent.payload.fileCount, 1)
+    assert.doesNotMatch(JSON.stringify(fileEvent), /new-body/)
+    ws.send('full')
+    const full = (await receive()).snapshot
+    assert.equal(full.files.entries[0].patch, 'new-body')
+    assert.equal(full.terminals.length, 1)
+    const api = host.routes.find(r => r.path === '/task-viz/api')
+    const result = await mockHttpCall(api, { url: '/task-viz/api/snapshot', body: { sessionId: sid, view: 'summary' } })
+    assert.doesNotMatch(result.body, /new-body|log-body/)
+    assert.equal(JSON.parse(result.body).result.commandCount, 1)
+    const legacy = await mockHttpCall(api, { url: '/task-viz/api/snapshot', body: { sessionId: sid } })
+    assert.match(legacy.body, /new-body/)
+  } finally {
+    ws?.terminate()
+    server.close()
+    await host.disposeAll()
+    cleanDir(baseDir)
+  }
+})
+
+test('diagnostics release only safe idle records and never delete persisted state', async () => {
+  const baseDir = mkdtempSync(join(tmpdir(), 'tv-cache-'))
+  const host = createMockHost({ withWebServer: true })
+  createTaskVizApply({ defineTool })(host.ctx, { baseDir, snapshotDebounceMs: 60000 })
+  const { store } = host.getProvided()
+  try {
+    await store.ensureHydrated('current')
+    await store.ensureHydrated('watching')
+    const off = store.subscribe('watching', () => {})
+    store.setFocusExplicit('dirty', 'in progress')
+    store.markTurnIdle('dirty')
+    store.updateFilesEntries('current', [{ path: 'x', patch: '中文' }])
+    const seed = new TaskVizStore(normalizeConfig({ baseDir }))
+    try {
+      seed.setFocusExplicit('idle', 'saved')
+      seed.markTurnIdle('idle')
+    } finally { await seed.dispose() }
+    await store.ensureHydrated('idle')
+    const api = host.routes.find(r => r.path === '/task-viz/api')
+    const req = { url: '/task-viz/api/diagnostics', body: { sessionId: 'current', releaseIdle: true } }
+    assert.equal((await mockHttpCall(api, req)).status, 415)
+    const result = await mockHttpCall(api, { ...req, headers: { 'content-type': 'application/json' } })
+    const stats = JSON.parse(result.body).result
+    assert.equal(stats.previewBytes, 6)
+    assert.equal(stats.released, 1)
+    assert.equal(stats.resident, 3)
+    assert.equal((await store.hydrate('idle')).focus.text, 'saved')
+    off()
+  } finally {
+    await host.disposeAll()
+    cleanDir(baseDir)
+  }
+})
 
 function cleanDir(dir) {
   try {

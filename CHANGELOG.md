@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Wait 180 ms before starting a passive session connection. Cancel it if the session is left before then. Opening the panel bypasses the wait.
+- Group changed files by folder and filter by review state or change type. Show line totals for the filtered list and acceptance progress across eligible files. Partially accepted files stay pending.
+- Search across folded and filtered files without losing the current view. Jumping to a distant hit mounts only the target alongside the current page.
+- Load file diffs and terminal streams on demand over one shared connection. Keep progress, live counts, review notifications and the timeline available while details are hidden.
+- Add a compact sidebar, step completion ring, local display preferences and on-demand cache diagnostics. Release saved idle sessions without deleting history.
+- Virtualize long unified diffs. Limit file navigation to 1,000 matches and bound highlights in repetitive lines. Expand the timeline only when requested.
+- Minify the browser bundle and add a summary payload budget to the memory regression check.
+
 ## 1.0.0 - 2026-12-29
 
 ### File review

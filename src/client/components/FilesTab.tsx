@@ -1,23 +1,17 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { FileDiffEntry, FileDiffStatus, FilesSnapshot } from '../../shared/types.js'
+import { memo, useCallback, useLayoutEffect, useEffect, useMemo, useRef, useState } from 'react'
+import type { FileDiffEntry, FilesSnapshot } from '../../shared/types.js'
+import { fileFilters, fileRows, filterFileItems, limitFileRows, summarizeFiles, type FileFilter } from '../file-list.js'
 import { parseDiffLines } from '../diff-lines.js'
-import { collectFileMatches, filterFiles, includesQuery } from '../search.js'
+import { type FileMatchItem, FILE_MATCH_LIMIT } from '../search.js'
 import { buttonStyle, theme } from '../theme.js'
 import { FileReview } from './FileReview.js'
 import { HighlightText } from './HighlightText.js'
 
-type FileStatusFilter = 'all' | 'added' | 'modified' | 'deleted'
-
-const DEFAULT_PATCH_LINES = 250
+const ROW_HEIGHT = 18
+const VIEW_ROWS = 18
+const OVERSCAN = 8
 const DEFAULT_VISIBLE_FILES = 25
 const VISIBLE_FILES_STEP = 25
-
-function matchesStatusFilter(status: FileDiffStatus, filter: FileStatusFilter): boolean {
-  if (filter === 'all') return true
-  if (filter === 'added') return status === 'A' || status === 'U'
-  if (filter === 'modified') return status === 'M' || status === 'R'
-  return status === 'D'
-}
 
 async function copyText(text: string): Promise<boolean> {
   try {
@@ -87,29 +81,36 @@ const PatchView = memo(function PatchView({
   activeGlobalIndex: number | undefined
   activeLineIndexForEntry: number | null
 }) {
-  const [showAllLines, setShowAllLines] = useState(false)
   const parsed = useMemo(() => parseDiffLines(entry.patch), [entry.patch])
-
-  const shouldExpandAll =
-    showAllLines ||
-    (activeLineIndexForEntry !== null && activeLineIndexForEntry >= DEFAULT_PATCH_LINES)
-
-  const displayed = shouldExpandAll ? parsed : parsed.slice(0, DEFAULT_PATCH_LINES)
-  const hiddenLineCount = Math.max(0, parsed.length - displayed.length)
+  const viewport = useRef<HTMLPreElement>(null)
+  const [top, setTop] = useState(0)
+  const virtual = parsed.length > VIEW_ROWS + OVERSCAN * 2
+  const start = virtual ? Math.max(0, Math.min(parsed.length - VIEW_ROWS, top) - OVERSCAN) : 0
+  const end = virtual ? Math.min(start + VIEW_ROWS + 2 * OVERSCAN, parsed.length) : parsed.length
+  useLayoutEffect(() => {
+    if (!viewport.current || !virtual || activeLineIndexForEntry === null) return
+    const row = Math.max(0, Math.min(parsed.length - VIEW_ROWS, activeLineIndexForEntry - VIEW_ROWS / 2))
+    viewport.current.scrollTop = row * ROW_HEIGHT
+    setTop(row)
+  }, [virtual, parsed, activeLineIndexForEntry, searchQuery])
 
   return (
     <div style={{ borderTop: `1px solid ${theme.border}`, backgroundColor: theme.bgBase }}>
-      <pre
+      <pre ref={viewport} tabIndex={virtual ? 0 : undefined} aria-label="差异预览"
+        onScroll={virtual ? e => setTop(Math.floor(e.currentTarget.scrollTop / ROW_HEIGHT)) : undefined}
         style={{
           margin: 0,
-          padding: '6px 0',
+          maxHeight: virtual ? VIEW_ROWS * ROW_HEIGHT : undefined,
+          overflowAnchor: 'none',
+          paddingBlock: virtual ? 0 : 6,
           overflowX: 'auto',
           fontFamily: theme.mono,
           fontSize: '11px',
-          lineHeight: 1.48,
+          lineHeight: ROW_HEIGHT + 'px',
         }}
       >
-        {displayed.map((pl) => {
+        {start > 0 && <div aria-hidden="true" style={{ height: start * ROW_HEIGHT }} />}
+        {parsed.slice(start, end).map((pl) => {
           const lineKey = `${entry.path}:${pl.index}`
           const lineBaseIdx = lineBaseIndexMap.get(lineKey)
           const isMatched = lineBaseIdx !== undefined
@@ -140,6 +141,7 @@ const PatchView = memo(function PatchView({
             <div
               key={pl.index}
               style={{
+                height: ROW_HEIGHT,
                 display: 'flex',
                 alignItems: 'baseline',
                 color,
@@ -194,26 +196,8 @@ const PatchView = memo(function PatchView({
             </div>
           )
         })}
+        {end < parsed.length && <div aria-hidden="true" style={{ height: (parsed.length - end) * ROW_HEIGHT }} />}
       </pre>
-      {hiddenLineCount > 0 && (
-        <button
-          type="button"
-          onClick={() => setShowAllLines(true)}
-          style={{
-            width: '100%',
-            border: 'none',
-            borderTop: `1px solid ${theme.borderSubtle}`,
-            backgroundColor: theme.bgLayer1,
-            color: theme.textSecondary,
-            fontSize: '11px',
-            padding: '5px 10px',
-            cursor: 'pointer',
-            textAlign: 'center',
-          }}
-        >
-          展开剩余 {hiddenLineCount} 行（共 {parsed.length} 行）
-        </button>
-      )}
     </div>
   )
 })
@@ -221,6 +205,8 @@ const PatchView = memo(function PatchView({
 export const FilesTab = memo(function FilesTab({
   sessionId,
   files,
+  entries,
+  matches,
   isGitRepo,
   searchQuery = '',
   activeMatchIndex = 0,
@@ -229,6 +215,8 @@ export const FilesTab = memo(function FilesTab({
 }: {
   sessionId: string
   files: FilesSnapshot
+  entries: FileDiffEntry[]
+  matches: FileMatchItem[]
   isGitRepo: boolean
   searchQuery?: string
   activeMatchIndex?: number
@@ -239,8 +227,11 @@ export const FilesTab = memo(function FilesTab({
     query: string
     map: Record<string, boolean>
   }>({ query: '', map: {} })
-  const [statusFilter, setStatusFilter] = useState<FileStatusFilter>('all')
+  const [statusFilter, setStatusFilter] = useState<FileFilter>('all')
+  const [grouped, setGrouped] = useState(false)
+  const [collapsed, setCollapsed] = useState(new Set<string>())
   const [visibleLimit, setVisibleLimit] = useState(DEFAULT_VISIBLE_FILES)
+  useEffect(() => { setVisibleLimit(DEFAULT_VISIBLE_FILES) }, [searchQuery, files.mode, grouped, statusFilter])
   const [busy, setBusy] = useState(false)
   const containerRef = useRef<HTMLDivElement>(null)
 
@@ -249,32 +240,13 @@ export const FilesTab = memo(function FilesTab({
     [manualState, searchQuery],
   )
 
-  const searchFilteredEntries = useMemo(
-    () => filterFiles(files.entries, searchQuery),
-    [files.entries, searchQuery],
-  )
-
-  const statusCounts = useMemo(() => {
-    let added = 0
-    let modified = 0
-    let deleted = 0
-    for (const e of searchFilteredEntries) {
-      if (e.status === 'A' || e.status === 'U') added++
-      else if (e.status === 'D') deleted++
-      else modified++
-    }
-    return { all: searchFilteredEntries.length, added, modified, deleted }
-  }, [searchFilteredEntries])
-
-  const visibleEntries = useMemo(
-    () => searchFilteredEntries.filter((e) => matchesStatusFilter(e.status, statusFilter)),
-    [searchFilteredEntries, statusFilter],
-  )
-
-  const matches = useMemo(
-    () => collectFileMatches(files.entries, searchQuery),
-    [files.entries, searchQuery],
-  )
+  // Search navigation covers every file. Restore filters and folded directories when cleared.
+  const { items, counts } = useMemo(() => summarizeFiles(entries), [entries])
+  const reviewable = counts.accepted + counts.pending
+  const folders = grouped && !searchQuery ? collapsed : undefined
+  const filter = searchQuery ? 'all' : statusFilter
+  const { visible, additions, deletions, incomplete } = useMemo(() => filterFileItems(items, filter), [items, filter])
+  const visibleEntries = useMemo(() => fileRows(visible, folders), [visible, folders])
 
   const { lineBaseIndexMap, headerIndexMap, fileHitCounts } = useMemo(() => {
     const lineBase = new Map<string, number>()
@@ -313,11 +285,7 @@ export const FilesTab = memo(function FilesTab({
         map: { ...currentMap, [targetPath]: true },
       }
     })
-    const idx = visibleEntries.findIndex((e) => e.path === targetPath)
-    if (idx >= 0 && idx >= visibleLimit) {
-      setVisibleLimit(idx + VISIBLE_FILES_STEP)
-    }
-  }, [searchQuery, activeMatch?.globalIndex, activeMatch?.entryPath, visibleEntries, visibleLimit])
+  }, [searchQuery, activeMatch?.globalIndex, activeMatch?.entryPath])
 
   const isActiveFileOpen = activeMatch
     ? (expandedMap[activeMatch.entryPath] ?? true)
@@ -341,7 +309,7 @@ export const FilesTab = memo(function FilesTab({
       }
     })
     return () => cancelAnimationFrame(raf)
-  }, [searchQuery, activeMatch?.globalIndex, isActiveFileOpen, visibleEntries.length, visibleLimit])
+  }, [searchQuery, activeMatch?.globalIndex, activeMatch?.entryPath, isActiveFileOpen, visibleEntries.length, visibleLimit])
 
   const toggleMode = useCallback(
     async (mode: 'session' | 'workspace'): Promise<void> => {
@@ -367,72 +335,57 @@ export const FilesTab = memo(function FilesTab({
   }, [busy, onRefresh])
 
   const displayedEntries = useMemo(
-    () => visibleEntries.slice(0, visibleLimit),
-    [visibleEntries, visibleLimit],
+    () => limitFileRows(visibleEntries, visibleLimit, activeMatch?.entryPath),
+    [visibleEntries, visibleLimit, activeMatch?.entryPath],
   )
   const hiddenFilesCount = Math.max(0, visibleEntries.length - displayedEntries.length)
 
   return (
     <div ref={containerRef} style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
-      {/* Scope & Refresh Toolbar */}
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' }}>
-        <div style={{ display: 'inline-flex', gap: '4px' }}>
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => void toggleMode('session')}
-            style={buttonStyle(files.mode === 'session')}
-          >
-            本会话改动 ({files.touchedPaths.length})
-          </button>
-          <button
-            type="button"
-            disabled={busy || !isGitRepo}
-            title={isGitRepo ? '显示整个工作区未提交变更' : '非 Git 目录仅支持会话内写前快照 Diff'}
-            onClick={() => void toggleMode('workspace')}
-            style={buttonStyle(files.mode === 'workspace')}
-          >
-            全工作区
-          </button>
+      <div className="tv-tools">
+        <div className="tv-tabs tv-scope" role="group" aria-label="变更范围">
+          <button type="button" disabled={busy} aria-pressed={files.mode === 'session'}
+            title={`本会话触及 ${files.touchedPaths.length} 个路径`}
+            onClick={() => void toggleMode('session')}>本会话</button>
+          <button type="button" disabled={busy || !isGitRepo} aria-pressed={files.mode === 'workspace'}
+            title={isGitRepo ? '工作区未提交的变更' : '非 Git 目录仅支持会话内变更'}
+            onClick={() => void toggleMode('workspace')}>工作区</button>
         </div>
-        <button type="button" disabled={busy} onClick={() => void handleRefresh()} style={buttonStyle(false)}>
-          {busy ? '刷新中...' : '刷新'}
+        <div style={{ flex: 1 }} />
+        {!searchQuery && <button type="button" className="tv-action" title="按目录分组" aria-label="按目录分组"
+          aria-pressed={grouped} onClick={() => setGrouped(!grouped)}>
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+            strokeWidth="1.65" strokeLinejoin="round" aria-hidden="true">
+            <path d="M2.5 7V6a2 2 0 0 1 2-2H10l2.6 3h6.9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-15a2 2 0 0 1-2-2V7ZM2.5 10h19"/>
+          </svg>
+        </button>}
+        <button type="button" className="tv-action" disabled={busy} title="刷新文件" aria-label="刷新文件"
+          onClick={() => void handleRefresh()}>
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+            strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <path d="M20 10a8 8 0 1 0 0 5M20 4v6h-6"/>
+          </svg>
         </button>
       </div>
 
-      {/* Status Filter Pills */}
-      {files.entries.length > 0 && (
-        <div style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', flexWrap: 'wrap' }}>
-          <button
-            type="button"
-            onClick={() => setStatusFilter('all')}
-            style={{ ...buttonStyle(statusFilter === 'all'), padding: '3px 8px', fontSize: '11px' }}
-          >
-            全部 ({statusCounts.all})
-          </button>
-          <button
-            type="button"
-            onClick={() => setStatusFilter('added')}
-            style={{ ...buttonStyle(statusFilter === 'added'), padding: '3px 8px', fontSize: '11px' }}
-          >
-            新增 ({statusCounts.added})
-          </button>
-          <button
-            type="button"
-            onClick={() => setStatusFilter('modified')}
-            style={{ ...buttonStyle(statusFilter === 'modified'), padding: '3px 8px', fontSize: '11px' }}
-          >
-            修改 ({statusCounts.modified})
-          </button>
-          <button
-            type="button"
-            onClick={() => setStatusFilter('deleted')}
-            style={{ ...buttonStyle(statusFilter === 'deleted'), padding: '3px 8px', fontSize: '11px' }}
-          >
-            删除 ({statusCounts.deleted})
-          </button>
-        </div>
-      )}
+      {files.entries.length > 0 && <div className="tv-file-summary">
+        {searchQuery ? <span>匹配 {counts.all} 个文件</span> : (
+          <select aria-label="筛选文件" value={statusFilter}
+            onChange={e => setStatusFilter(e.target.value as FileFilter)}>
+            {Object.entries(fileFilters).map(([key, name]) => (
+              <option key={key} value={key}>{name} ({counts[key as FileFilter]})</option>
+            ))}
+          </select>
+        )}
+        <span title={incomplete ? '不含二进制及预览不完整的文件' : '当前筛选结果的增删行总数'}>
+          <span style={{ color: theme.success }}>+{additions}</span>{' '}
+          <span style={{ color: theme.error }}>−{deletions}</span>{incomplete && ' *'}
+        </span>
+        {reviewable > 0 && <span style={{ marginLeft: 'auto' }} title="当前范围所有可审阅的文件，不受状态筛选影响">
+          已接受 {counts.accepted}/{reviewable}
+        </span>}
+      </div>}
+      {matches.length === FILE_MATCH_LIMIT && <div className="tv-note">最多定位前 {FILE_MATCH_LIMIT} 个匹配，缩小搜索范围可查看更多。</div>}
 
       {!isGitRepo && (
         <div style={{ fontSize: '11px', color: theme.textSecondary }}>
@@ -467,10 +420,26 @@ export const FilesTab = memo(function FilesTab({
           无匹配的文件变更
         </div>
       ) : (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-          {displayedEntries.map((entry) => {
-            const patchHit = Boolean(searchQuery && includesQuery(entry.patch, searchQuery))
-            const isOpen = expandedMap[entry.path] ?? (patchHit || displayedEntries.length <= 3)
+        <div className={folders ? 'tv-folders' : 'tv-files'}>
+          {displayedEntries.map(row => {
+            if ('directory' in row) {
+              const { directory, count } = row
+              const folded = collapsed.has(directory)
+              return <button type="button" key={'dir:' + directory} className="tv-directory"
+                aria-expanded={!folded} onClick={() => {
+                  const next = new Set(collapsed)
+                  if (folded) next.delete(directory)
+                  else next.add(directory)
+                  setCollapsed(next)
+                }}>
+                <span aria-hidden="true">{folded ? '▸' : '▾'}</span>
+                <span title={directory}>{directory || '根目录'}</span>
+                <span>{count}</span>
+              </button>
+            }
+            const { entry, state } = row
+            const patchHit = activeMatch?.entryPath === entry.path
+            const isOpen = expandedMap[entry.path] ?? (patchHit || (!searchQuery && !folders && filter === 'all' && entries.length <= 3))
             const headerMatchIdx = headerIndexMap.get(entry.path)
             const isHeaderActive =
               headerMatchIdx !== undefined && headerMatchIdx === activeMatch?.globalIndex
@@ -480,16 +449,20 @@ export const FilesTab = memo(function FilesTab({
 
             return (
               <div
-                key={entry.path}
+                key={'file:' + entry.path}
                 style={{
-                  borderRadius: '8px',
+                  borderRadius: folders && !isOpen ? 0 : '12px',
                   overflow: 'hidden',
-                  border: `1px solid ${activeMatch?.entryPath === entry.path ? theme.warning : theme.border}`,
-                  backgroundColor: theme.bgLayer1,
+                  contentVisibility: isOpen ? 'visible' : 'auto',
+                  containIntrinsicSize: 'auto 48px',
+                  border: folders && !isOpen ? undefined : `1px solid ${activeMatch?.entryPath === entry.path ? theme.warning : theme.border}`,
+                  backgroundColor: folders && !isOpen ? undefined : theme.bgLayer1,
                 }}
               >
                 <div
                   role="button"
+                  aria-expanded={isOpen}
+                  title={entry.path}
                   tabIndex={0}
                   onClick={() =>
                     setManualState({
@@ -524,26 +497,29 @@ export const FilesTab = memo(function FilesTab({
                     <span style={{ fontFamily: theme.mono, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0, flex: 1 }}>
                       <strong style={{ color: theme.accent, marginRight: '6px' }}>{entry.status}</strong>
                       <HighlightText
-                        text={entry.path}
+                        text={folders ? entry.path.slice(entry.path.lastIndexOf('/') + 1) : entry.path}
                         query={searchQuery}
                         baseMatchIndex={headerMatchIdx}
                         activeMatchIndex={activeMatch?.globalIndex}
                       />
                     </span>
                     <span style={{ flexShrink: 0, display: 'inline-flex', alignItems: 'center', gap: '8px', fontSize: '11px', fontFamily: theme.mono }}>
+                      {state === 'accepted' && <span style={{ color: theme.success }} title="已接受" aria-label="已接受">✓</span>}
+                      {state === 'partial' && <span style={{ color: theme.accent }}>部分</span>}
+                      {state === 'conflict' && <span style={{ color: theme.warning }}>冲突</span>}
                       {searchQuery && hits > 0 && (
                         <span style={{ color: theme.warning }}>{hits} 处</span>
                       )}
-                      <span style={{ color: theme.success }}>+{entry.additions}</span>
-                      <span style={{ color: theme.error }}>-{entry.deletions}</span>
+                      <span style={{ color: entry.additions ? theme.success : theme.textSecondary }}>+{entry.additions}</span>
+                      <span style={{ color: entry.deletions ? theme.error : theme.textSecondary }}>−{entry.deletions}</span>
                       <span style={{ fontSize: '10px', color: theme.textSecondary }}>{isOpen ? '▾' : '▸'}</span>
                     </span>
                   </div>
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: '4px' }}>
-                    <SmallCopyAction label="复制路径" text={entry.path} />
-                    {entry.patch && <SmallCopyAction label="复制 Patch" text={entry.patch} />}
-                  </div>
                 </div>
+                {isOpen && <div style={{ display: 'flex', alignItems: 'center', gap: 6, padding: '0 9px 4px' }}>
+                  <SmallCopyAction label="复制路径" text={entry.path} />
+                  {entry.patch && <SmallCopyAction label="复制 Patch" text={entry.patch} />}
+                </div>}
                 {isOpen && (
                   <FileReview key={sessionId + ':' + (entry.revision ?? files.updatedAt)}
                     sessionId={sessionId} entry={entry} searching={!!searchQuery}>
@@ -570,7 +546,7 @@ export const FilesTab = memo(function FilesTab({
             onClick={() => setVisibleLimit((n) => n + VISIBLE_FILES_STEP)}
             style={{ ...buttonStyle(false), padding: '4px 10px', fontSize: '11px' }}
           >
-            显示更多文件（还有 {hiddenFilesCount} 个）
+            显示更多（剩余 {hiddenFilesCount} 项）
           </button>
           <button
             type="button"

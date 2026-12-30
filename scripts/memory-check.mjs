@@ -43,6 +43,32 @@ try {
       console.log(`${i} commands: retained heap +${growth.toFixed(2)} MiB, snapshot ${size} bytes`)
     }
   }
+
+  // Compare the two transport views of the same warm session. Do not use
+  // environment-sensitive timing as a CI gate.
+  store.updateFilesEntries(sessionId, Array.from({ length: 250 }, (_, i) => ({
+    path: 'src/module-' + i + '.ts', status: 'M', additions: 1, deletions: 1,
+    patch: '@@ -1 +1 @@\n-before\n+' + 'x'.repeat(6000), touchedBySession: true,
+  })))
+  function measure(view) {
+    const samples = []
+    let size
+    for (let i = 0; i < 35; i++) {
+      const start = performance.now()
+      const data = store.serializeSnapshot(sessionId, 'ws', view)
+      const result = JSON.parse(data).snapshot
+      if (i >= 5) samples.push(performance.now() - start)
+      size ??= Buffer.byteLength(data)
+      if (view === 'summary' && (result.files.entries.length || result.terminals.length ||
+          result.fileCount !== 250 || result.commandCount !== 80)) throw Error('Invalid summary snapshot')
+    }
+    samples.sort((a, b) => a - b)
+    console.log(view + ': ' + size + ' bytes, median JSON encode/decode ' + samples[15].toFixed(2) + ' ms')
+    return size
+  }
+  const full = measure('full')
+  const compact = measure('summary')
+  if (compact > 32 * 1024 || compact > full / 25) throw Error('Summary payload over budget')
 } finally {
   await store.dispose()
   await rm(baseDir, { recursive: true, force: true })

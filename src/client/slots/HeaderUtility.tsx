@@ -10,7 +10,7 @@ export interface HeaderUtilityProps extends InlineSlotProps {
 
 function HeaderUtilityBody(props: HeaderUtilityProps) {
   const sessionId = props.sessionId ?? props.session?.id ?? props.session?.sessionId
-  const { snapshot } = useTaskViz(sessionId)
+  const { snapshot } = useTaskViz(sessionId, 'summary', 'badge')
   const hasPending = Boolean(snapshot?.pendingReview)
   const [hovered, setHovered] = useState(false)
 

@@ -25,8 +25,24 @@ export function HighlightText({
   const nodes: ReactNode[] = []
   let pos = 0
   let occ = 0
+  // Keep long repetitive lines intact while limiting the number of React nodes.
+  const selected = activeMatchIndex !== undefined && baseMatchIndex !== undefined
+    ? activeMatchIndex - baseMatchIndex : 0
+  const skip = Math.max(0, selected - 24)
+  while (occ < skip) {
+    const idx = hay.indexOf(needle, pos)
+    if (idx < 0) { pos = occ = 0; break }
+    pos = idx + needle.length
+    occ++
+  }
+  if (pos > 0) nodes.push(<Fragment key="prefix">{text.slice(0, pos)}</Fragment>)
+  const stop = occ + 48
 
   while (pos < text.length) {
+    if (occ >= stop) {
+      nodes.push(<Fragment key="suffix">{text.slice(pos)}</Fragment>)
+      break
+    }
     const idx = hay.indexOf(needle, pos)
     if (idx < 0) {
       nodes.push(<Fragment key={`t-${pos}`}>{text.slice(pos)}</Fragment>)

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useDeferredValue, useEffect, useMemo, useState } from 'react'
 import type { DshClientContext } from '../../shared/types.js'
 import { ArtifactsTab } from '../components/ArtifactsTab.js'
 import { ErrorBoundary } from '../components/ErrorBoundary.js'
@@ -7,15 +7,25 @@ import { ProgressTab } from '../components/ProgressTab.js'
 import { TerminalsTab } from '../components/TerminalsTab.js'
 import { useTaskViz } from '../hooks/useTaskViz.js'
 import {
-  collectFileMatches,
+  searchFiles,
   collectTerminalMatches,
-  countTabSearchMatches,
   filterArtifacts,
-  filterFiles,
   filterSteps,
   filterSubagents,
 } from '../search.js'
-import { theme } from '../theme.js'
+import { PanelSettings, readPreferences } from '../components/PanelSettings.js'
+import { panelStyle } from '../panel-style.js'
+
+const paths = {
+  search: 'M16 16l5 5M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 1 1 15 0',
+  settings: 'M3 7h3m6 0h9M3 17h9m6 0h3M12 7a3 3 0 1 1-6 0 3 3 0 1 1 6 0M18 17a3 3 0 1 1-6 0 3 3 0 1 1 6 0',
+  prev: 'm6 15 6-6 6 6', next: 'm6 9 6 6 6-6', clear: 'M6 6l12 12M6 18 18 6',
+}
+function Icon({ name }: { name: keyof typeof paths }) {
+  return <svg width={name === 'settings' ? 18 : 15} height={name === 'settings' ? 18 : 15}
+    viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"
+    strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={paths[name]} /></svg>
+}
 
 type TabKey = 'progress' | 'files' | 'artifacts' | 'terminals'
 
@@ -58,355 +68,155 @@ function OverviewPanelBody(props: OverviewPanelProps) {
   }
   const sessionId = navParams?.sessionId ?? props.sessionId ?? mountedSession
 
-  const {
-    snapshot,
-    connected,
-    resolveReview,
-    setFilesMode,
-    refreshFiles,
-    readArtifact,
-  } = useTaskViz(sessionId)
+  return <SessionPanel key={sessionId} sessionId={sessionId} initialTab={navParams?.initialTab} />
+}
 
-  const [tab, setTab] = useState<TabKey>(navParams?.initialTab ?? 'progress')
+function SessionPanel({ sessionId, initialTab }: { sessionId?: string; initialTab?: TabKey }) {
+  const [tab, setTab] = useState<TabKey>(initialTab ?? 'progress')
+  const [preferences, setPreferences] = useState(readPreferences)
+  const [settings, setSettings] = useState(false)
   const [query, setQuery] = useState('')
   const [matchIndex, setMatchIndex] = useState(0)
-  const normalizedQuery = query.trim().toLowerCase()
+  const normalizedQuery = useDeferredValue(query.trim().toLowerCase())
+  const view = !preferences.lazy || normalizedQuery ? 'full'
+    : tab === 'files' || tab === 'terminals' ? tab : 'summary'
+  const { snapshot, connected, resolveReview, setFilesMode, refreshFiles, readArtifact } = useTaskViz(sessionId, view)
+  const pending = snapshot?.pendingReview
+  const loading = !!snapshot?.view && view !== 'summary' && snapshot.view !== 'full' && snapshot.view !== view
 
-  useEffect(() => {
-    setMatchIndex(0)
-  }, [normalizedQuery, tab])
+  // A files-only snapshot can already answer a file search while other tabs load.
+  const waitingForTab = loading && (tab === 'files' || tab === 'terminals') && snapshot?.view !== tab
 
+  useEffect(() => { setMatchIndex(0) }, [normalizedQuery, tab])
+  useEffect(() => { if (initialTab) setTab(initialTab) }, [initialTab])
   useEffect(() => {
-    if (navParams?.initialTab) {
-      setTab(navParams.initialTab)
-    }
-  }, [navParams?.initialTab])
-
-  useEffect(() => {
-    if (snapshot?.pendingReview && snapshot.autoOpenOnReview !== false) {
+    if (pending && snapshot?.autoOpenOnReview !== false) {
+      setSettings(false)
+      setQuery('')
       setTab('artifacts')
     }
-  }, [snapshot?.pendingReview?.reviewId, snapshot?.autoOpenOnReview])
+  }, [pending?.reviewId, snapshot?.autoOpenOnReview])
 
-  const {
-    progressCount,
-    filesCount,
-    artifactsCount,
-    terminalsCount,
-    activeTabMatchCount,
-  } = useMemo(() => {
-    if (!snapshot) {
-      return {
-        progressCount: undefined as number | undefined,
-        filesCount: undefined as number | undefined,
-        artifactsCount: undefined as number | undefined,
-        terminalsCount: undefined as number | undefined,
-        activeTabMatchCount: 0,
-      }
-    }
-    const pCount = normalizedQuery
-      ? filterSteps(snapshot.steps, normalizedQuery).length +
-        filterSubagents(snapshot.subagents, normalizedQuery).length
-      : snapshot.steps.length || undefined
-    const fCount = normalizedQuery
-      ? filterFiles(snapshot.files.entries, normalizedQuery).length
-      : snapshot.files.entries.length || undefined
-    const aCount = normalizedQuery
-      ? filterArtifacts(snapshot.artifacts, normalizedQuery).length
-      : snapshot.artifacts.length || undefined
-    const totalEntries = snapshot.terminals.reduce(
-      (sum, t) => sum + (t.entries?.length ?? 0),
-      0,
-    )
-    const tCount = normalizedQuery
-      ? collectTerminalMatches(snapshot.terminals, normalizedQuery).length
-      : (totalEntries > 0 ? totalEntries : snapshot.terminals.length) || undefined
-    const activeCount = normalizedQuery
-      ? tab === 'files'
-        ? collectFileMatches(snapshot.files.entries, normalizedQuery).length
-        : countTabSearchMatches(snapshot, tab, normalizedQuery)
-      : 0
-    return {
-      progressCount: pCount,
-      filesCount: fCount,
-      artifactsCount: aCount,
-      terminalsCount: tCount,
-      activeTabMatchCount: activeCount,
-    }
-  }, [snapshot, normalizedQuery, tab])
-
+  // Never scan patch bodies or terminal output on an unrelated focus/clock update.
+  const files = snapshot?.files.entries
+  const terminals = snapshot?.terminals
+  const steps = snapshot?.steps
+  const agents = snapshot?.subagents
+  const artifacts = snapshot?.artifacts
+  const { visible: visibleFiles, matches: fileMatches } = useMemo(() => searchFiles(files ?? [], normalizedQuery), [files, normalizedQuery])
+  const terminalMatches = useMemo(() => collectTerminalMatches(terminals ?? [], normalizedQuery), [terminals, normalizedQuery])
+  const matches = normalizedQuery && steps && agents && artifacts ? {
+    progress: filterSteps(steps, normalizedQuery).length + filterSubagents(agents, normalizedQuery).length,
+    files: fileMatches.length,
+    terminals: terminalMatches.length,
+    artifacts: filterArtifacts(artifacts, normalizedQuery).length,
+  } : null
   if (!sessionId || !snapshot) {
-    return (
-      <div
-        style={{
-          padding: '16px',
-          color: theme.textSecondary,
-          fontSize: '12px',
-          backgroundColor: theme.bgBase,
-          height: '100%',
-          minHeight: 0,
-          boxSizing: 'border-box',
-        }}
-      >
-        {sessionId ? '正在连接 Task Viz 会话状态...' : '请先选择一个会话以查看任务执行总览。'}
-      </div>
-    )
+    return <div role="status" style={{ padding: 16, opacity: .65, fontSize: 12 }}>
+      {sessionId ? '正在连接会话…' : '选择一个会话以查看进度'}
+    </div>
   }
-
-  const safeMatchIndex =
-    activeTabMatchCount > 0
-      ? ((matchIndex % activeTabMatchCount) + activeTabMatchCount) % activeTabMatchCount
-      : 0
-
-  const stepMatch = (delta: 1 | -1): void => {
-    if (activeTabMatchCount <= 0) return
-    setMatchIndex((prev) => ((prev + delta) % activeTabMatchCount + activeTabMatchCount) % activeTabMatchCount)
+  const total = matches?.[tab] ?? 0
+  const safeMatchIndex = total ? ((matchIndex % total) + total) % total : 0
+  const stepMatch = (n: number) => setMatchIndex(safeMatchIndex + n)
+  const counts = {
+    progress: snapshot.steps.length,
+    files: snapshot.fileCount ?? snapshot.files.entries.length,
+    artifacts: snapshot.artifacts.length,
+    terminals: snapshot.commandCount ?? (snapshot.terminals.reduce((n,t) => n + (t.entries?.length ?? 0), 0) || snapshot.terminals.length),
   }
-
-  const tabs: Array<{ key: TabKey; label: string; count?: number; alert?: boolean }> = [
-    { key: 'progress', label: '进度', count: progressCount },
-    { key: 'files', label: '文件变更', count: filesCount },
-    {
-      key: 'artifacts',
-      label: 'Artifacts',
-      count: artifactsCount,
-      alert: Boolean(snapshot.pendingReview),
-    },
-    { key: 'terminals', label: '终端', count: terminalsCount },
-  ]
-
+  const tabs = [['progress', '进度'], ['files', '文件'], ['artifacts', '产物'], ['terminals', '终端']] as const
   return (
-    <div
-      style={{
-        display: 'flex',
-        flexDirection: 'column',
-        height: '100%',
-        minHeight: 0,
-        backgroundColor: theme.bgBase,
-        color: theme.textPrimary,
-        fontFamily: 'system-ui, -apple-system, sans-serif',
-      }}
-    >
-      {/* Header Tabs */}
-      <div
-        style={{
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          padding: '8px 10px',
-          borderBottom: `1px solid ${theme.border}`,
-          backgroundColor: theme.bgLayer1,
-          gap: '8px',
-        }}
-      >
-        <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap' }}>
-          {tabs.map((item) => {
-            const active = tab === item.key
-            return (
-              <button
-                key={item.key}
-                type="button"
-                onClick={() => setTab(item.key)}
-                style={{
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: '5px',
-                  padding: '5px 9px',
-                  borderRadius: '6px',
-                  border: active ? `1px solid ${theme.accentBorder}` : '1px solid transparent',
-                  backgroundColor: active ? theme.accentSoft : 'transparent',
-                  color: active ? theme.accent : theme.textSecondary,
-                  fontSize: '12px',
-                  fontWeight: active ? 600 : 500,
-                  cursor: 'pointer',
-                  transition: 'background-color 150ms ease, color 150ms ease',
-                }}
-              >
-                <span>{item.label}</span>
-                {item.count !== undefined && (
-                  <span style={{ fontSize: '11px', opacity: 0.8 }}>({item.count})</span>
-                )}
-                {item.alert && (
-                  <span
-                    style={{
-                      width: '7px',
-                      height: '7px',
-                      borderRadius: '50%',
-                      backgroundColor: theme.warning,
-                    }}
-                  />
-                )}
-              </button>
-            )
-          })}
-        </div>
-
-        <span
-          title={connected ? '实时增量已连接' : '重连中'}
-          style={{
-            width: '8px',
-            height: '8px',
-            borderRadius: '50%',
-            flexShrink: 0,
-            backgroundColor: connected ? theme.success : theme.warning,
-          }}
-        />
-      </div>
-
-      {/* Search Bar */}
-      <div
-        style={{
-          padding: '6px 10px',
-          borderBottom: `1px solid ${theme.borderSubtle}`,
-          backgroundColor: theme.bgBase,
-        }}
-      >
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            gap: '6px',
-            padding: '4px 8px',
-            borderRadius: '6px',
-            border: `1px solid ${normalizedQuery ? theme.accentBorder : theme.border}`,
-            backgroundColor: theme.bgLayer1,
-          }}
-        >
-          <input
-            type="text"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Escape' && query) {
-                e.stopPropagation()
-                setQuery('')
-              } else if (e.key === 'Enter' && normalizedQuery && activeTabMatchCount > 0) {
-                e.preventDefault()
-                stepMatch(e.shiftKey ? -1 : 1)
-              }
-            }}
-            placeholder="搜索步骤、子代理、文件/Diff、Artifacts 或终端日志..."
-            style={{
-              flex: 1,
-              minWidth: 0,
-              border: 'none',
-              outline: 'none',
-              backgroundColor: 'transparent',
-              color: theme.textPrimary,
-              fontSize: '12px',
-            }}
-          />
-          {normalizedQuery && (
-            <>
-              <span
-                style={{
-                  fontSize: '11px',
-                  fontFamily: theme.mono,
-                  color: activeTabMatchCount > 0 ? theme.textSecondary : theme.error,
-                  flexShrink: 0,
-                }}
-              >
-                {activeTabMatchCount > 0 ? `${safeMatchIndex + 1}/${activeTabMatchCount}` : '0/0'}
-              </span>
-              <button
-                type="button"
-                title="上一个命中 (Shift+Enter)"
-                disabled={activeTabMatchCount === 0}
-                onClick={() => stepMatch(-1)}
-                style={{
-                  border: 'none',
-                  background: 'transparent',
-                  color: activeTabMatchCount > 0 ? theme.textPrimary : theme.textSecondary,
-                  opacity: activeTabMatchCount > 0 ? 1 : 0.4,
-                  cursor: activeTabMatchCount > 0 ? 'pointer' : 'default',
-                  fontSize: '12px',
-                  padding: '0 3px',
-                  lineHeight: 1,
-                }}
-              >
-                ↑
-              </button>
-              <button
-                type="button"
-                title="下一个命中 (Enter)"
-                disabled={activeTabMatchCount === 0}
-                onClick={() => stepMatch(1)}
-                style={{
-                  border: 'none',
-                  background: 'transparent',
-                  color: activeTabMatchCount > 0 ? theme.textPrimary : theme.textSecondary,
-                  opacity: activeTabMatchCount > 0 ? 1 : 0.4,
-                  cursor: activeTabMatchCount > 0 ? 'pointer' : 'default',
-                  fontSize: '12px',
-                  padding: '0 3px',
-                  lineHeight: 1,
-                }}
-              >
-                ↓
-              </button>
-            </>
-          )}
-          {query && (
-            <button
-              type="button"
-              title="清空搜索 (Esc)"
-              onClick={() => setQuery('')}
-              style={{
-                border: 'none',
-                background: 'transparent',
-                color: theme.textSecondary,
-                cursor: 'pointer',
-                fontSize: '12px',
-                padding: '0 4px',
-                lineHeight: 1,
-              }}
-            >
-              ✕
+    <div className="tv-shell" data-compact={preferences.compact}>
+      <style>{panelStyle}</style>
+      <div className="tv-top">
+        {settings ? <div className="tv-tools" style={{ justifyContent: 'space-between', height: 33 }}>
+          <strong>Task Viz 设置</strong>
+          <button type="button" className="tv-link" onClick={() => setSettings(false)}>完成</button>
+        </div> : <>
+          <div className="tv-tools">
+            <div className="tv-tabs" role="group" aria-label="任务总览">
+              {tabs.map(([key, title]) => {
+                const count = matches ? matches[key] : counts[key]
+                return <button key={key} type="button" aria-pressed={key === tab} onClick={() => setTab(key)}
+                  title={title + ' · ' + count}>
+                  {title}
+                  {(matches || (preferences.showCounts && count > 0)) && <small>{count > 99 ? '99+' : count}</small>}
+                  {key === 'artifacts' && pending && <i aria-label="待审阅" />}
+                </button>
+              })}
+            </div>
+            <button type="button" className="tv-action" title="设置与性能诊断" aria-label="设置与性能诊断" onClick={() => setSettings(true)}>
+              <Icon name="settings" />
+              {!connected && <i className="tv-dot" aria-label="重连中" />}
             </button>
-          )}
-        </div>
+          </div>
+          <div className="tv-search">
+            <Icon name="search" />
+            <input aria-label="搜索所有面板" placeholder="搜索任务、文件、产物和日志" value={query}
+              onChange={e => setQuery(e.target.value)}
+              onKeyDown={e => {
+                if (e.key === 'Escape' && query) { e.stopPropagation(); setQuery('') }
+                if (e.nativeEvent.isComposing || !total) return
+                if (e.key === 'Enter' || e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                  e.preventDefault()
+                  stepMatch(e.key === 'ArrowUp' || (e.key === 'Enter' && e.shiftKey) ? -1 : 1)
+                }
+              }} />
+            {query && <>
+              <span aria-live="polite">{loading ? '…' : total ? (safeMatchIndex + 1) + '/' + total : '0/0'}</span>
+              <button type="button" className="tv-action" aria-label="上一个匹配" disabled={!total} onClick={() => stepMatch(-1)}><Icon name="prev" /></button>
+              <button type="button" className="tv-action" aria-label="下一个匹配" disabled={!total} onClick={() => stepMatch(1)}><Icon name="next" /></button>
+              <button type="button" className="tv-action" aria-label="清空搜索" onClick={() => setQuery('')}><Icon name="clear" /></button>
+            </>}
+          </div>
+        </>}
       </div>
-
-      {/* Tab Body */}
-      <div style={{ flex: 1, minHeight: 0, overflow: 'auto', padding: '12px' }}>
-        {tab === 'progress' && (
-          <ProgressTab
-            activity={snapshot.activity}
-            focus={snapshot.focus}
-            steps={snapshot.steps}
-            subagents={snapshot.subagents}
-            searchQuery={normalizedQuery}
-            activeMatchIndex={safeMatchIndex}
-          />
-        )}
-        {tab === 'files' && (
-          <FilesTab
-            sessionId={sessionId}
-            files={snapshot.files}
-            isGitRepo={snapshot.isGitRepo}
-            searchQuery={normalizedQuery}
-            activeMatchIndex={safeMatchIndex}
-            onModeChange={setFilesMode}
-            onRefresh={refreshFiles}
-          />
-        )}
-        {tab === 'artifacts' && (
-          <ArtifactsTab
-            artifacts={snapshot.artifacts}
-            pendingReview={snapshot.pendingReview}
-            searchQuery={normalizedQuery}
-            activeMatchIndex={safeMatchIndex}
-            readArtifact={readArtifact}
-            onResolveReview={resolveReview}
-          />
-        )}
-        {tab === 'terminals' && (
-          <TerminalsTab
-            terminals={snapshot.terminals}
-            searchQuery={normalizedQuery}
-            activeMatchIndex={safeMatchIndex}
-          />
-        )}
+      <div className="tv-body" key={settings ? 'settings' : tab}>
+        {settings ? <PanelSettings sessionId={sessionId} preferences={preferences} onChange={setPreferences} connected={connected} />
+          : waitingForTab ? <p className="tv-note" role="status">正在加载详情…</p> : <>
+            {tab === 'progress' && (
+              <ProgressTab
+                activity={snapshot.activity}
+                focus={snapshot.focus}
+                steps={snapshot.steps}
+                subagents={snapshot.subagents}
+                searchQuery={normalizedQuery}
+                activeMatchIndex={safeMatchIndex}
+              />
+            )}
+            {tab === 'files' && (
+              <FilesTab
+                sessionId={sessionId}
+                files={snapshot.files}
+                entries={visibleFiles}
+                matches={fileMatches}
+                isGitRepo={snapshot.isGitRepo}
+                searchQuery={normalizedQuery}
+                activeMatchIndex={safeMatchIndex}
+                onModeChange={setFilesMode}
+                onRefresh={refreshFiles}
+              />
+            )}
+            {tab === 'artifacts' && (
+              <ArtifactsTab
+                artifacts={snapshot.artifacts}
+                pendingReview={snapshot.pendingReview}
+                searchQuery={normalizedQuery}
+                activeMatchIndex={safeMatchIndex}
+                readArtifact={readArtifact}
+                onResolveReview={resolveReview}
+              />
+            )}
+            {tab === 'terminals' && (
+              <TerminalsTab
+                terminals={snapshot.terminals}
+                matches={terminalMatches}
+                searchQuery={normalizedQuery}
+                activeMatchIndex={safeMatchIndex}
+              />
+            )}
+          </>}
       </div>
     </div>
   )

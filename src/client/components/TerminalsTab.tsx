@@ -5,7 +5,7 @@ import type {
   TerminalSnapshot,
 } from '../../shared/types.js'
 import {
-  collectTerminalMatches,
+  type TerminalMatchItem,
   entryMatchesQuery,
   filterTerminals,
   getTerminalEntries,
@@ -326,7 +326,9 @@ const CommandCard = memo(function CommandCard({
     <div
       data-term-card-id={entry.id}
       style={{
-        borderRadius: '8px',
+        borderRadius: '12px',
+        contentVisibility: expanded || hasActiveMatchInside ? 'visible' : 'auto',
+        containIntrinsicSize: 'auto 38px',
         border: `1px solid ${
           hasActiveMatchInside
             ? theme.warning
@@ -344,6 +346,7 @@ const CommandCard = memo(function CommandCard({
       <button
         type="button"
         data-term-match-idx={headerGlobalIdx}
+        aria-expanded={expanded}
         onClick={() => onToggle(entry.id, expanded)}
         style={{
           width: '100%',
@@ -606,19 +609,17 @@ const CommandCard = memo(function CommandCard({
 
 export const TerminalsTab = memo(function TerminalsTab({
   terminals,
+  matches,
   searchQuery = '',
   activeMatchIndex = 0,
 }: {
   terminals: TerminalSnapshot[]
+  matches: TerminalMatchItem[]
   searchQuery?: string
   activeMatchIndex?: number
 }) {
   const visibleTerminals = useMemo(
     () => filterTerminals(terminals, searchQuery),
-    [terminals, searchQuery],
-  )
-  const matches = useMemo(
-    () => collectTerminalMatches(terminals, searchQuery),
     [terminals, searchQuery],
   )
 
@@ -753,7 +754,7 @@ export const TerminalsTab = memo(function TerminalsTab({
     }
     if (bulkExpand === 'all') return true
     if (bulkExpand === 'none') return false
-    if (searchQuery && entryMatchesQuery(entry, searchQuery)) return true
+    if (searchQuery) return activeMatch?.entryId === entry.id
     return (
       idx === 0 ||
       entry.status === 'running' ||

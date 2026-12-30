@@ -51,13 +51,13 @@ export interface FileMatchItem {
   globalIndex: number
 }
 
-export function countOccurrences(text: string, query: string): number {
+export function countOccurrences(text: string, query: string, limit = Infinity): number {
   if (!query || !text) return 0
   const hay = text.toLowerCase()
   const needle = query.toLowerCase()
   let count = 0
   let pos = 0
-  while (pos <= hay.length - needle.length) {
+  while (pos <= hay.length - needle.length && count < limit) {
     const idx = hay.indexOf(needle, pos)
     if (idx < 0) break
     count++
@@ -66,12 +66,22 @@ export function countOccurrences(text: string, query: string): number {
   return count
 }
 
+// A single-character search in a generated file can have millions of hits.
+export const FILE_MATCH_LIMIT = 1000
+
 export function collectFileMatches(
   entries: FileDiffEntry[],
   query: string,
 ): FileMatchItem[] {
-  if (!query) return []
+  return searchFiles(entries, query).matches
+}
+
+export function searchFiles(entries: FileDiffEntry[], query: string) {
   const visible = filterFiles(entries, query)
+  return { visible, matches: query ? collectVisibleFileMatches(visible, query) : [] }
+}
+
+function collectVisibleFileMatches(visible: FileDiffEntry[], query: string) {
   const matches: FileMatchItem[] = []
   let globalIndex = 0
 
@@ -79,7 +89,7 @@ export function collectFileMatches(
     const lines = entry.patch.split('\n')
     let lineHitCount = 0
     for (let i = 0; i < lines.length; i++) {
-      const occ = countOccurrences(lines[i] ?? '', query)
+      const occ = countOccurrences(lines[i] ?? '', query, FILE_MATCH_LIMIT - globalIndex)
       for (let k = 0; k < occ; k++) {
         matches.push({
           entryPath: entry.path,
@@ -89,6 +99,7 @@ export function collectFileMatches(
         })
         globalIndex++
         lineHitCount++
+        if (globalIndex === FILE_MATCH_LIMIT) return matches
       }
     }
     if (lineHitCount === 0) {
@@ -99,6 +110,7 @@ export function collectFileMatches(
         globalIndex,
       })
       globalIndex++
+      if (globalIndex === FILE_MATCH_LIMIT) return matches
     }
   }
   return matches

@@ -15,7 +15,7 @@ const OVERVIEW_TAB_ID = 'dsh-plugin-task-viz:overview'
 const OVERVIEW_KIND = 'task-viz'
 
 function OverviewTabTitle(props: { sessionId?: string }) {
-  const { snapshot } = useTaskViz(props.sessionId)
+  const { snapshot } = useTaskViz(props.sessionId, 'summary', 'badge')
   const hasPending = Boolean(snapshot?.pendingReview)
   return createElement(
     'span',
@@ -108,7 +108,7 @@ export function apply(ctx: DshClientContext): void {
     const offTabType = tabs.register({
       id: OVERVIEW_TAB_ID,
       kind: OVERVIEW_KIND,
-      keepMounted: true,
+      keepMounted: false,
       priority: 'extension',
       title: () => 'Task Viz',
       guide: [
@@ -164,6 +164,8 @@ export function apply(ctx: DshClientContext): void {
       if (!sid) return
       let shouldAutoOpen = true
       currentSub = subscribeSessionViz(sid, {
+        view: 'summary',
+        defer: true,
         onSnapshot: (snap) => {
           shouldAutoOpen = snap.autoOpenOnReview ?? true
           const nextReviewId = snap.pendingReview?.reviewId

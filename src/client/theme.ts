@@ -31,8 +31,8 @@ export const badgeStyle = (color: string): CSSProperties => ({
   fontSize: '11px',
   fontWeight: 600,
   color,
-  backgroundColor: `color-mix(in srgb, ${color} 14%, transparent)`,
-  border: `1px solid color-mix(in srgb, ${color} 45%, transparent)`,
+  backgroundColor: `color-mix(in srgb, ${color} 10%, transparent)`,
+  border: 'none',
 })
 
 export const buttonStyle = (
@@ -45,10 +45,10 @@ export const buttonStyle = (
     justifyContent: 'center',
     gap: '6px',
     padding: '5px 11px',
-    borderRadius: '6px',
+    borderRadius: '8px',
     fontSize: '12px',
     cursor: 'pointer',
-    transition: 'background-color 150ms ease, color 150ms ease, border-color 150ms ease',
+    lineHeight: 1.45,
   }
 
   if (variant === 'primary') {
@@ -65,7 +65,7 @@ export const buttonStyle = (
     return {
       ...base,
       fontWeight: 600,
-      border: `1px solid ${theme.accentBorder}`,
+      border: '1px solid transparent',
       backgroundColor: theme.accentSoft,
       color: theme.accent,
     }
@@ -74,8 +74,8 @@ export const buttonStyle = (
   return {
     ...base,
     fontWeight: 500,
-    border: `1px solid ${theme.border}`,
-    backgroundColor: 'transparent',
+    border: '1px solid transparent',
+    backgroundColor: 'var(--tv-fill, transparent)',
     color: theme.textSecondary,
   }
 }

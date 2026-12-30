@@ -23,6 +23,7 @@ before(async () => {
       `export * from ${JSON.stringify(resolve(root, 'src/shared/activity.ts').replaceAll('\\', '/'))}`,
       `export * from ${JSON.stringify(resolve(root, 'src/client/components/FileReview.tsx').replaceAll('\\', '/'))}`,
       `export * from ${JSON.stringify(resolve(root, 'src/client/api.ts').replaceAll('\\', '/'))}`,
+      `export * from ${JSON.stringify(resolve(root, 'src/client/file-list.ts').replaceAll('\\', '/'))}`,
       `export * from ${JSON.stringify(resolve(root, 'src/client/search.ts').replaceAll('\\', '/'))}`,
       `export * from ${JSON.stringify(resolve(root, 'src/client/markdown.ts').replaceAll('\\', '/'))}`,
       `export * from ${JSON.stringify(resolve(root, 'src/client/diff-lines.ts').replaceAll('\\', '/'))}`,
@@ -348,6 +349,75 @@ test('subscribeSessionViz shares the socket snapshot and fetches only on a seque
   }
 })
 
+test('scoped subscribers share one socket and drop obsolete snapshots on fast switches', () => {
+  const old = globalThis.WebSocket
+  const sockets = []
+  const sent = []
+  const snapshots = []
+  globalThis.WebSocket = class {
+    readyState = 0
+    constructor(url) { this.url = url; sockets.push(this) }
+    send(value) { sent.push(value) }
+    close() { this.readyState = 3 }
+  }
+  const listen = view => api.subscribeSessionViz('lazy', {
+    view, onSnapshot: snap => snapshots.push(snap.view), onDelta() {},
+  })
+  const dock = listen('summary')
+  const panel = listen('files')
+  try {
+    const socket = sockets[0]
+    assert.match(socket.url, /view=summary/)
+    socket.readyState = 1
+    socket.onopen()
+    const show = view => socket.onmessage({ data: JSON.stringify({
+      type: 'snapshot', snapshot: { ...makeEmptySnapshot('lazy', 2), view },
+    }) })
+    show('summary')
+    assert.equal(snapshots.length, 0)
+    show('files')
+    panel.setView('full')
+    panel.setView('terminals')
+    show('full')
+    show('terminals')
+    panel.dispose()
+    show('summary')
+    assert.equal(sockets.length, 1)
+    assert.deepEqual(sent, ['files', 'full', 'terminals', 'summary'])
+    assert.deepEqual(snapshots, ['files', 'files', 'terminals', 'terminals', 'summary'])
+    assert.ok(api.firstSnapshotMs('lazy') >= 0)
+  } finally {
+    panel.dispose()
+    dock.dispose()
+    globalThis.WebSocket = old
+  }
+  assert.equal(api.firstSnapshotMs('lazy'), undefined)
+})
+
+test('summary deltas preserve timeline and counts without log bodies', () => {
+  const snap = makeEmptySnapshot('lazy', 1)
+  const cmd = { toolName: 'bash', status: 'failed' }
+  const event = { sessionId: 'lazy', seq: 2, at: 2000 }
+  const full = api.applyDeltaToSnapshot(snap, { ...event, type: 'terminal.command.upserted',
+    payload: { terminalId: 't', entry: { ...cmd, id: 'one', stdout: ['secret'] } } })
+  const small = api.applyDeltaToSnapshot(snap, { ...event, type: 'counts.updated',
+    payload: { commandCount: 1, command: cmd } })
+  assert.deepEqual(small.activity, full.activity)
+  assert.equal(small.commandCount, 1)
+  assert.equal(small.terminals.length, 0)
+  const files = api.applyDeltaToSnapshot(small, { ...event, seq: 3, type: 'counts.updated',
+    payload: { fileCount: 4, isGitRepo: false } })
+  assert.equal(files.fileCount, 4)
+  assert.equal(files.commandCount, 1)
+  assert.equal(files.isGitRepo, false)
+})
+
+test('broad file searches have a bounded navigation index', () => {
+  const hits = api.collectFileMatches([{ path: 'big', patch: 'x'.repeat(200000) }], 'x')
+  assert.equal(hits.length, 1000)
+  assert.equal(hits.at(-1).globalIndex, 999)
+})
+
 test('a suspended animation frame keeps one latest state and releases timers on switch', async () => {
   const out = join(tempDir, 'suspended.mjs')
   await build({
@@ -359,11 +429,12 @@ test('a suspended animation frame keeps one latest state and releases timers on 
         b.onResolve({ filter: /^(react|\.\.\/api\.js)$/ }, args => ({ path: args.path, namespace: 'mock' }))
         b.onLoad({ filter: /.*/, namespace: 'mock' }, () => ({ contents: `
           export const useState = v => [v, x => globalThis.hookHarness.updates.push(x)]
-          export const useEffect = fn => { globalThis.hookHarness.cleanup = fn() }
+          export const useEffect = fn => { const off = fn(); if (off) globalThis.hookHarness.cleanup = off }
+          export const useRef = () => ({})
           export const useCallback = fn => fn
           export const subscribeSessionViz = (_, sub) => {
             globalThis.hookHarness.sub = sub
-            return { dispose() {} }
+            return { dispose() {}, setView() {} }
           }
           export const readArtifactContent = () => {}
           export const refreshFilesDiff = () => {}
@@ -780,4 +851,93 @@ test('tree is parent-first even after reordering, and split view aligns replacem
   assert.equal(pairs[1][1].raw, '+b')
   assert.equal(pairs[2][0], undefined)
   assert.equal(pairs[2][1].newLine, 2)
+})
+
+test('file summary counts partial reviews as pending and excludes incomplete line totals', () => {
+  const file = { path: 'src/index.ts', status: 'M', revision: 'r1', additions: 2, deletions: 1,
+    patch: '@@ -1 +1 @@\n-left\n+right\n@@ -99 +99 @@\n+end' }
+  const { counts, items } = api.summarizeFiles([
+    { ...file, accepted: [0] }, { ...file, accepted: [0, 1] }, { ...file, status: 'R', conflict: true },
+    { ...file, status: 'U', revision: undefined }, { ...file, status: 'D', truncated: true },
+    { ...file, status: 'A', binary: true }, { ...file, status: 'M' },
+  ])
+  assert.deepEqual(counts, { all: 7, accepted: 1, conflict: 1, readonly: 3, pending: 2,
+    modified: 4, added: 2, deleted: 1 })
+  const { additions, deletions, incomplete } = api.filterFileItems(items, 'all')
+  assert.equal(api.filterFileItems(items, 'conflict').additions, 2)
+  assert.equal(additions, 10)
+  assert.equal(deletions, 5)
+  assert.equal(incomplete, true)
+  assert.deepEqual(api.filterFileItems(items, 'pending').visible.map(row => row.state), ['partial', 'pending'])
+  assert.equal(api.filterFileItems(items, 'added').visible.length, 2)
+})
+
+test('folder groups keep duplicate basenames separate and skip patch access for pending files', () => {
+  const entries = ['src/ui/main.ts', 'main.ts', 'test/main.ts', 'src/ui/a.ts'].map(path => ({
+    path, revision: 'r', status: 'A', additions: 1, deletions: 0,
+    get patch() { throw new Error('unnecessary patch read') },
+  }))
+  const { items } = api.summarizeFiles(entries)
+  assert.equal(api.fileRows(items), items)
+  const rows = api.fileRows(items, new Set(['src/ui/']))
+  assert.deepEqual(rows.map(row => row.entry?.path ?? row), [
+    { directory: 'src/ui/', count: 2 }, { directory: '', count: 1 }, 'main.ts',
+    { directory: 'test/', count: 1 }, 'test/main.ts',
+  ])
+  assert.deepEqual(api.fileRows(api.filterFileItems(items, 'accepted').visible, new Set()), [])
+})
+
+test('search returns the full file list even when navigation is capped', () => {
+  const entries = [{ path: 'a.ts', patch: 'x'.repeat(2000) }, { path: 'x.ts', patch: '' }]
+  const result = api.searchFiles(entries, 'x')
+  assert.equal(result.matches.length, api.FILE_MATCH_LIMIT)
+  assert.deepEqual(result.visible, entries)
+  assert.equal(api.searchFiles(entries, '').visible, entries)
+})
+
+test('reverse navigation to the last hit only mounts one extra file', () => {
+  const rows = Array.from({ length: 1000 }, (_, i) => ({ entry: { path: String(i) } }))
+  const page = api.limitFileRows(rows, 25, '999')
+  assert.equal(page.length, 26)
+  assert.equal(page.at(-1), rows[999])
+  assert.equal(api.limitFileRows(rows, 25, '5').length, 25)
+  assert.equal(api.limitFileRows(rows, 25).length, 25)
+})
+
+test('passive subscriptions skip transient chats, share a delayed socket and yield to an open panel', async () => {
+  const previous = globalThis.WebSocket
+  const sockets = []
+  const subscriptions = []
+  const subscribe = (id, options = {}) => {
+    const sub = api.subscribeSessionViz(id, {
+      view: 'summary', defer: true, onDelta() {}, onSnapshot() {}, ...options,
+    })
+    subscriptions.push(sub)
+    return sub
+  }
+  try {
+    globalThis.WebSocket = class {
+      constructor(url) { this.url = new URL(url); sockets.push(this) }
+      close() { this.closed = true }
+    }
+    for (let i = 0; i < 50; i++) subscribe('transient-' + i).dispose()
+    const watch = subscribe('active')
+    const badge = subscribe('active')
+    subscribe('panel')
+    assert.equal(sockets.length, 0)
+    subscribe('panel', { defer: false, view: 'files' })
+    assert.equal(sockets.length, 1)
+    assert.equal(sockets[0].url.searchParams.get('view'), 'files')
+    await new Promise(resolve => setTimeout(resolve, 240))
+    assert.equal(sockets.length, 2)
+    assert.equal(sockets[1].url.searchParams.get('sessionId'), 'active')
+    assert.equal(sockets[1].url.searchParams.get('view'), 'summary')
+    watch.dispose()
+    assert.ok(!sockets[1].closed)
+    badge.dispose()
+    assert.ok(sockets[1].closed)
+  } finally {
+    for (const sub of subscriptions) sub.dispose()
+    globalThis.WebSocket = previous
+  }
 })

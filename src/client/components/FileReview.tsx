@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react'
 import type { FileDiffEntry } from '../../shared/types.js'
+import { canReview, hunkHeaders } from '../file-list.js'
 import { callTaskVizApi } from '../api.js'
 import { parseDiffLines, type ParsedDiffLine } from '../diff-lines.js'
 import { buttonStyle, theme } from '../theme.js'
@@ -68,7 +69,8 @@ export function FileReview({ sessionId, entry, children, searching }: {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [confirm, setConfirm] = useState<number | 'all' | null>(null)
-  const hunks = useMemo(() => [...entry.patch.matchAll(/^@@ -[^\n]+/gm)].map(m => m[0]), [entry.patch])
+  const reviewable = canReview(entry)
+  const hunks = useMemo(() => reviewable ? hunkHeaders(entry.patch) : [], [entry.patch, reviewable])
   const accepted = entry.accepted ?? []
   const run = async (action: 'accept' | 'undo' | 'read', hunk?: number) => {
     setBusy(true)
@@ -107,13 +109,13 @@ export function FileReview({ sessionId, entry, children, searching }: {
         <button style={buttonStyle(view === 'split')} onClick={() => setView('split')}>分栏</button>}
       {!entry.binary && entry.status !== 'D' &&
         <button disabled={busy} style={buttonStyle(view === 'file')} onClick={() => void run('read')}>打开文件</button>}
-      {entry.revision && controls()}
+      {reviewable && controls()}
     </div>}
     {entry.conflict && <div style={{ ...bar, color: theme.warning }}>检测到其他修改，已禁用撤销。</div>}
-    {entry.revision && hunks.length > 1 && !searching && hunks.map((h, i) => (
+    {reviewable && hunks.length > 1 && !searching && hunks.map((h, i) => (
       <div style={bar} key={i}><code style={{ flex: 1 }}>{h}</code>{controls(i)}</div>
     ))}
-    {confirm !== null && <div style={{ ...bar, background: theme.warningSoft }}>
+    {reviewable && confirm !== null && <div style={{ ...bar, background: theme.warningSoft }}>
       <span>确认{entry.status === 'A' ? '移除本次新增的文件' : confirm === 'all' ? '还原整个文件' : '还原所选变更块'}？会先备份当前内容。</span>
       <button style={buttonStyle()} onClick={() => setConfirm(null)}>取消</button>
       <button style={buttonStyle()} onClick={() => void run('undo', confirm === 'all' ? undefined : confirm)}>确认撤销</button>

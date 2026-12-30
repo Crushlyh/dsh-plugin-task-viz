@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState } from 'react'
-import type { ArtifactMeta, SessionVizSnapshot } from '../../shared/types.js'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import type { ArtifactMeta, SessionVizSnapshot, SnapshotView } from '../../shared/types.js'
 import {
   readArtifactContent,
   refreshFilesDiff,
@@ -17,7 +17,10 @@ export interface UseTaskVizResult {
   readArtifact: (artifactId: string) => Promise<{ meta: ArtifactMeta; content: string }>
 }
 
-export function useTaskViz(sessionId: string | undefined): UseTaskVizResult {
+export function useTaskViz(
+  sessionId: string | undefined, view: SnapshotView = 'summary', scope: 'panel' | 'dock' | 'badge' = 'panel',
+): UseTaskVizResult {
+  const subscription = useRef<ReturnType<typeof subscribeSessionViz>>()
   const [snapshot, setSnapshot] = useState<SessionVizSnapshot | null>(null)
   const [connected, setConnected] = useState(false)
   useEffect(() => {
@@ -41,12 +44,16 @@ export function useTaskViz(sessionId: string | undefined): UseTaskVizResult {
       pending = null
     }
     const sub = subscribeSessionViz(sessionId, {
+      view,
+      defer: scope !== 'panel',
       onSnapshot: (snap) => {
         cancel()
         pending = null
         setSnapshot(snap)
       },
-      onDelta: (_, latest) => {
+      onDelta: (event, latest) => {
+        if (scope !== 'panel' && event.type !== 'review.changed' &&
+            (scope === 'badge' || !['focus.updated', 'steps.updated', 'subagent.upserted'].includes(event.type))) return
         pending = latest
         if (frame !== undefined) return
         if (typeof requestAnimationFrame === 'function') {
@@ -55,15 +62,18 @@ export function useTaskViz(sessionId: string | undefined): UseTaskVizResult {
           fallback = setTimeout(flush, 1000)
         } else flush()
       },
-      onConnectionChange: setConnected,
+      onConnectionChange: scope === 'panel' ? setConnected : undefined,
     })
+    subscription.current = sub
 
     return () => {
       pending = null
       cancel()
+      subscription.current = undefined
       sub.dispose()
     }
-  }, [sessionId])
+  }, [sessionId, scope])
+  useEffect(() => { subscription.current?.setView(view) }, [view])
 
   const resolveReview = useCallback(
     async (reviewId: string, approved: boolean, feedback?: string) => {
@@ -78,7 +88,7 @@ export function useTaskViz(sessionId: string | undefined): UseTaskVizResult {
       if (!sessionId) return
       const res = await switchFilesDiffMode(sessionId, mode)
       setSnapshot((prev) =>
-        prev?.sessionId === sessionId
+        prev?.sessionId === sessionId && prev.fileCount === undefined
           ? {
               ...prev,
               files: {
@@ -98,7 +108,7 @@ export function useTaskViz(sessionId: string | undefined): UseTaskVizResult {
     if (!sessionId) return
     const entries = await refreshFilesDiff(sessionId)
     setSnapshot((prev) =>
-      prev?.sessionId === sessionId
+      prev?.sessionId === sessionId && prev.fileCount === undefined
         ? {
             ...prev,
             files: {

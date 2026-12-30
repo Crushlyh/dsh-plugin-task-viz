@@ -30,8 +30,14 @@ export function updateActivity(
       started = !ended
       text = ended ? '本轮结束' : event.payload.text
       break
+    case 'counts.updated':
     case 'terminal.command.upserted': {
-      const e = event.payload.entry
+      if (event.type === 'counts.updated' && event.payload.fileCount !== undefined) {
+        text = '变更列表 · ' + event.payload.fileCount + ' 个文件'
+        break
+      }
+      const e = event.type === 'counts.updated' ? event.payload.command : event.payload.entry
+      if (!e) return prev
       command = e.status !== 'running'
       failed = command && e.status !== 'completed'
       text = (failed ? '命令失败' : command ? '命令完成' : '执行命令') + ' · ' + e.toolName

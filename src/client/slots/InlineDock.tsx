@@ -11,7 +11,7 @@ export interface InlineDockProps extends InlineSlotProps {
 
 function InlineDockBody(props: InlineDockProps) {
   const sessionId = props.sessionId ?? props.session?.id ?? props.session?.sessionId
-  const { snapshot } = useTaskViz(sessionId)
+  const { snapshot } = useTaskViz(sessionId, 'summary', 'dock')
   const [expanded, setExpanded] = useState(false)
 
   if (!snapshot) return null
@@ -44,8 +44,8 @@ function InlineDockBody(props: InlineDockProps) {
         maxWidth: 'var(--dsh-composer-card-max-width, 912px)',
         margin: '0 auto 6px',
         padding: '7px 12px',
-        borderRadius: '10px',
-        border: `1px solid ${hasPending ? theme.warning : theme.border}`,
+        borderRadius: '13px',
+        border: `1px solid ${hasPending ? theme.warning : theme.borderSubtle}`,
         backgroundColor: theme.bgLayer1,
         color: theme.textPrimary,
         fontSize: '12px',
@@ -102,7 +102,7 @@ function InlineDockBody(props: InlineDockProps) {
                 padding: '2px 4px',
               }}
             >
-              步骤 {doneCount}/{snapshot.steps.length} {expanded ? '▲' : '▼'}
+              步骤 {doneCount}/{snapshot.steps.length} {expanded ? '▴' : '▾'}
             </button>
           )}
           <button
@@ -114,8 +114,8 @@ function InlineDockBody(props: InlineDockProps) {
             }}
             style={{
               backgroundColor: hasPending ? theme.warningSoft : 'transparent',
-              border: `1px solid ${hasPending ? theme.warning : theme.border}`,
-              color: hasPending ? theme.warning : theme.textPrimary,
+              border: 'none',
+              color: hasPending ? theme.warning : theme.accent,
               borderRadius: '6px',
               padding: '3px 9px',
               fontSize: '11px',
@@ -123,7 +123,7 @@ function InlineDockBody(props: InlineDockProps) {
               cursor: 'pointer',
             }}
           >
-            {hasPending ? '去审阅' : '总览面板'}
+            {hasPending ? '去审阅' : '总览'}
           </button>
         </div>
       </div>

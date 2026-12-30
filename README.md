@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-Standalone Antigravity-style task execution visualization plugin for **DeepSeek Harness (`dsh`)**.
+Lightweight task visualization plugin for **DeepSeek Harness (`dsh`)**.
 
 ## Features
 
@@ -15,6 +15,16 @@ Standalone Antigravity-style task execution visualization plugin for **DeepSeek 
 - **Zero-Config Graceful Degradation**: Works across **Web**, **Electron Desktop** (`dsh-app://app/`), **CLI** (compact stderr updates + TTY prompt), and **Headless** (`fail-fast` or `auto-approve`).
 
 ## Screenshots
+
+Development preview with sample data. The 1.0.0 release still uses the earlier layout.
+
+| Progress | Compact mode | Settings and diagnostics |
+| :---: | :---: | :---: |
+| ![Progress and agents](assets/screenshots/panel-progress.png) | ![Narrow dark sidebar](assets/screenshots/panel-dark.png) | ![Loading preferences and diagnostics](assets/screenshots/panel-settings.png) |
+
+In the [development file panel](assets/screenshots/panel-files.png), use the folder button to group files by directory. The pending filter includes partially accepted files. Line totals follow the filter. An asterisk indicates that binary or incomplete previews were excluded. Acceptance progress covers all reviewable files in scope. Clearing a search restores your filter and folded folders.
+
+### 1.0.0 interface
 
 | Progress & Inline Dock | Hybrid Diff & Cross-Tab Search |
 | :---: | :---: |
@@ -73,6 +83,10 @@ Even if the model does not call these tools explicitly, the plugin automatically
 - Shell commands (`ops_bash`, `bash`, `pwsh`, etc.) as structured cards with `stdout`/`stderr`, exit code, and duration.
 
 ### 3. Interactive Controls & Shortcuts
+
+In the development build, open the sliders at the top right for on-demand loading, tab counts and compact spacing. Preferences are local to the client. The default stream skips file patches and terminal logs until the corresponding tab opens. Cross-tab search requests both and indexes the first 1,000 file matches. Unified diffs render a window of rows around the viewport. Use the copy patch action for the entire available preview.
+
+Diagnostics run only when you open settings, refresh or release idle cache. First snapshot latency starts at subscription and excludes rendering the conversation. Text sizes count UTF-8 bytes. Releasing cache keeps active, subscribed, unsaved and pending-review sessions and leaves disk history and backups intact.
 
 - **Cross-Tab Search**: Type in the top search bar of the right panel.
   - `Enter` / `↓`: Jump to next match (auto-switches terminals and auto-expands matched file diffs / command cards).

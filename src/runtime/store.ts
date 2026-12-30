@@ -9,6 +9,7 @@ import type {
   PendingReviewState,
   ResolvedTaskVizConfig,
   SessionVizSnapshot,
+  SnapshotView,
   StepsAuthority,
   SubagentNode,
   TaskStep,
@@ -179,6 +180,15 @@ interface SessionRecord {
   lastAccessedAt: number
   stepsTurnEnded: boolean
   stepsTurnId?: string
+}
+
+// Copy mutable containers only. Patch strings can span MiB and are immutable.
+function copyFiles(files: FilesSnapshot): FilesSnapshot {
+  return {
+    ...files,
+    touchedPaths: [...files.touchedPaths],
+    entries: files.entries.map(e => e.accepted ? { ...e, accepted: [...e.accepted] } : { ...e }),
+  }
 }
 
 export type DeltaListener = (event: VizDeltaEvent) => void
@@ -454,16 +464,73 @@ export class TaskVizStore {
     return structuredClone(this.snapshotView(rec))
   }
 
-  serializeSnapshot(sessionId: string, transport: 'http' | 'ws'): string {
-    const snapshot = this.snapshotView(this.ensureRecord(sessionId))
+  private commandCount(rec: SessionRecord): number {
+    let count = 0
+    for (const term of rec.terminals.values()) count += term.entries.length
+    return count || rec.terminals.size
+  }
+
+  // Only collect diagnostics on explicit request. These are UTF-8 content sizes, not process RAM.
+  diagnostics(sessionId: string, releaseIdle = false) {
+    const id = sanitizeSessionId(sessionId)
+    const rec = this.ensureRecord(id)
+    let released = 0
+    if (releaseIdle) {
+      for (const [sid, other] of this.sessions) {
+        if (sid === id || other.dirty || other.persistTimer || this.pendingFlushes.has(sid)) continue
+        if (!this.isSessionEvictable(sid, other) || other.snapshot.focus.source !== 'idle' ||
+            other.snapshot.subagents.some(a => a.status === 'running' || a.status === 'waiting')) continue
+        if (this.sessions.delete(sid)) released++
+      }
+    }
+    let terminalBytes = 0
+    for (const term of rec.terminals.values()) {
+      terminalBytes += term.totalBytes
+      for (const e of term.entries) terminalBytes += streamSize(e.stdout) + streamSize(e.stderr)
+    }
+    return {
+      resident: this.sessions.size, limit: this.maxResidentSessions, released,
+      terminalBytes, baselineBytes: rec.baselineBytes,
+      previewBytes: rec.snapshot.files.entries.reduce((n, e) => n + Buffer.byteLength(e.patch), 0),
+    }
+  }
+
+  serializeSnapshot(sessionId: string, transport: 'http' | 'ws', view?: SnapshotView): string {
+    const rec = this.ensureRecord(sessionId)
+    const snapshot = this.snapshotView(rec, view)
     return JSON.stringify(transport === 'ws' ? { type: 'snapshot', snapshot } : { ok: true, result: snapshot })
   }
 
-  private snapshotView(rec: SessionRecord): SessionVizSnapshot {
+  // Preserve sequence numbers and timeline data without transferring a hidden tab's content.
+  projectDelta(event: VizDeltaEvent, view: SnapshotView): VizDeltaEvent {
+    if (view === 'full') return event
+    const { sessionId, seq, at } = event
+    if (event.type === 'files.updated' && view !== 'files') {
+      return { sessionId, seq, at, type: 'counts.updated', payload: {
+        fileCount: event.payload.entries.length, isGitRepo: event.payload.isGitRepo,
+      } }
+    }
+    if (view !== 'terminals' && (event.type === 'terminal.appended' || event.type === 'terminal.command.upserted')) {
+      const entry = event.type === 'terminal.command.upserted' ? event.payload.entry : undefined
+      return { sessionId, seq, at, type: 'counts.updated', payload: {
+        commandCount: this.commandCount(this.ensureRecord(sessionId)),
+        command: entry && { toolName: entry.toolName, status: entry.status },
+      } }
+    }
+    return event
+  }
+
+  private snapshotView(rec: SessionRecord, view?: SnapshotView): SessionVizSnapshot {
+    const files = rec.snapshot.files
+    const skipFiles = view === 'summary' || view === 'terminals'
+    const skipTerminals = view === 'summary' || view === 'files'
     return {
       ...rec.snapshot,
+      ...(view && { view }),
+      ...(skipFiles && { fileCount: files.entries.length, files: { ...files, entries: [], touchedPaths: [] } }),
+      ...(skipTerminals && { commandCount: this.commandCount(rec) }),
       autoOpenOnReview: this.config.autoOpenOnReview,
-      terminals: [...rec.terminals.values()].map(
+      terminals: skipTerminals ? [] : [...rec.terminals.values()].map(
         ({ lineBytes: _lb, totalBytes: _tb, ...rest }): TerminalSnapshot => rest,
       ),
     }
@@ -604,7 +671,7 @@ export class TaskVizStore {
     if (rec.snapshot.isGitRepo === isGitRepo) return
     rec.snapshot.isGitRepo = isGitRepo
     rec.snapshot.files.isGitRepo = isGitRepo
-    this.emit(rec, { type: 'files.updated', payload: structuredClone(rec.snapshot.files) })
+    this.emit(rec, { type: 'files.updated', payload: copyFiles(rec.snapshot.files) })
   }
 
   private resetStaleStepsForNewTurn(rec: SessionRecord, incomingTurnId?: string): void {
@@ -796,7 +863,7 @@ export class TaskVizStore {
 
   getFilesState(sessionId: string): FilesSnapshot {
     const rec = this.ensureRecord(sessionId)
-    return structuredClone(rec.snapshot.files)
+    return copyFiles(rec.snapshot.files)
   }
 
   addTouchedPath(sessionId: string, relPath: string, workspaceRoot?: string): void {
@@ -816,8 +883,8 @@ export class TaskVizStore {
     const rec = this.ensureRecord(sessionId)
     rec.snapshot.files.mode = mode
     rec.snapshot.files.updatedAt = Date.now()
-    this.emit(rec, { type: 'files.updated', payload: structuredClone(rec.snapshot.files) })
-    return structuredClone(rec.snapshot.files)
+    this.emit(rec, { type: 'files.updated', payload: copyFiles(rec.snapshot.files) })
+    return copyFiles(rec.snapshot.files)
   }
 
   updateFilesEntries(sessionId: string, entries: FilesSnapshot['entries']): boolean {
@@ -847,7 +914,7 @@ export class TaskVizStore {
     }
     rec.snapshot.files.entries = entries.map((e) => ({ ...e }))
     rec.snapshot.files.updatedAt = Date.now()
-    this.emit(rec, { type: 'files.updated', payload: structuredClone(rec.snapshot.files) })
+    this.emit(rec, { type: 'files.updated', payload: copyFiles(rec.snapshot.files) })
     return true
   }
 
